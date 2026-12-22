@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { supabase, supabaseConfigured } from "@/lib/supabase";
+import { getSupabase, supabaseConfigured, REMEMBER_PREF_KEY, REMEMBERED_EMAIL_KEY } from "@/lib/supabase";
+import { setMusic, setMusicVolume, setSfxEnabled, sfx } from "@/lib/audio";
 
 /* ============================== Types ============================== */
 type Stat = "STR" | "AGI" | "INT" | "VIT" | "CHA";
@@ -15,7 +16,7 @@ type State = {
   doneDaily: string[]; doneWeekly: string[]; doneMonthly: string[]; emergencyDone: string;
   fluteStage: number; inventory: Item[]; titles: string[]; history: Log[];
   fightsToday: number; bossWeek: string; wins: number; losses: number;
-  penalty: boolean; expBoostUntil: string; focusUntil: string; redeemed: string[];
+  penalty: boolean; expBoostUntil: string; focusUntil: string; redeemed: string[]; lastLoginBonus?: string;
 };
 const GOALS = [
   "Fit body + time to study & partner", "Unstoppable study mastery", "Learn flute (side quest)",
@@ -30,7 +31,7 @@ const fresh = (): State => ({
   doneDaily: [], doneWeekly: [], doneMonthly: [], emergencyDone: "",
   fluteStage: 0, inventory: [], titles: ["Weakest Hunter"], history: [],
   fightsToday: 0, bossWeek: "", wins: 0, losses: 0,
-  penalty: false, expBoostUntil: "", focusUntil: "", redeemed: [],
+  penalty: false, expBoostUntil: "", focusUntil: "", redeemed: [], lastLoginBonus: "",
 });
 const expNeed = (lvl: number) => 100 + (lvl - 1) * 40;
 function rankOf(lvl: number) {
@@ -170,6 +171,44 @@ function grind(lvl: number, cal: string) {
   return { reps, km };
 }
 
+/* ============================== FX components ============================== */
+function CountUp({ value, suffix = "" }: { value: number; suffix?: string }) {
+  const [display, setDisplay] = useState(value);
+  const prev = useRef(value);
+  useEffect(() => {
+    const from = prev.current; const to = value; prev.current = value;
+    if (from === to) { setDisplay(to); return; }
+    if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) { setDisplay(to); return; }
+    const start = performance.now(); const dur = 650; let raf = 0;
+    const tick = (now: number) => {
+      const k = Math.min(1, (now - start) / dur);
+      setDisplay(Math.round(from + (to - from) * (1 - Math.pow(1 - k, 3))));
+      if (k < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [value]);
+  return <>{display.toLocaleString()}{suffix}</>;
+}
+function Burst({ burstKey }: { burstKey: number }) {
+  if (!burstKey) return null;
+  return (
+    <div className="burst" key={burstKey} aria-hidden="true">
+      {Array.from({ length: 42 }).map((_, i) => {
+        const angle = (i / 42) * Math.PI * 2 + (i % 5) * 0.13;
+        const dist = 90 + ((i * 53) % 170);
+        return <i key={i} style={{
+          ["--bx" as any]: `${Math.cos(angle) * dist}px`,
+          ["--by" as any]: `${Math.sin(angle) * dist - 60}px`,
+          ["--bh" as any]: `${[190, 210, 265, 45, 150][i % 5]}`,
+          animationDelay: `${(i % 7) * 18}ms`,
+        }} />;
+      })}
+      <span className="burst-ring" /><span className="burst-ring delay" />
+    </div>
+  );
+}
+
 /* ============================== App ============================== */
 export default function Page() {
   const [s, setS] = useState<State>(fresh());
@@ -180,6 +219,17 @@ export default function Page() {
   const [levelUp, setLevelUp] = useState(0);
   const [user, setUser] = useState<any>(null);
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(true);
+  const [showPw, setShowPw] = useState(false);
+  const [musicOn, setMusicOn] = useState(false);
+  const [volume, setVolume] = useState(0.5);
+  const [sfxOn, setSfxOn] = useState(true);
+  const [burstKey, setBurstKey] = useState(0);
+  const [notifPerm, setNotifPerm] = useState<string>("default");
+  const [notifEmergency, setNotifEmergency] = useState(true);
+  const [notifDaily, setNotifDaily] = useState(false);
+  const [dailyTime, setDailyTime] = useState("08:00");
+  const rememberRef = useRef(true);
   const [battle, setBattle] = useState<{ m: any; log: string[]; php: number; mhp: number; over: boolean } | null>(null);
   const saveTimer = useRef<any>(null);
   const today = istDate(); const wk = weekKeyOf(today); const mk = today.slice(0, 7);
@@ -202,10 +252,11 @@ export default function Page() {
   function persist(next: State) {
     setS(next);
     try { localStorage.setItem("solo-levelling-state", JSON.stringify(next)); } catch {}
-    if (supabase && user) {
+    const client = getSupabase(rememberRef.current);
+    if (client && user) {
       clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(async () => {
-        await supabase!.from("player_state").upsert({ user_id: user.id, player_name: next.name, state: next });
+        await client.from("player_state").upsert({ user_id: user.id, player_name: next.name, state: next });
       }, 600);
     }
   }
@@ -236,7 +287,7 @@ export default function Page() {
       const r = rankOf(next.level);
       if (!next.titles.includes(r.title)) next.titles.push(r.title);
     }
-    if (ups > 0) setLevelUp(next.level);
+    if (ups > 0) { setLevelUp(next.level); setTimeout(() => sfx(next.level >= 50 ? "arise" : "levelup"), 60); setBurstKey(Date.now()); }
     return { next, exp, gold };
   }
   function addItem(state: State, item: Omit<Item, "qty">) {
@@ -248,14 +299,32 @@ export default function Page() {
     (async () => {
       let st: State | null = null;
       try { const raw = localStorage.getItem("solo-levelling-state"); if (raw) st = { ...fresh(), ...JSON.parse(raw) }; } catch {}
-      if (supabase) {
-        const { data } = await supabase!.auth.getSession();
+      // Remember-me prefs + audio prefs + remembered email prefill
+      let rememberPref = true;
+      try {
+        rememberPref = localStorage.getItem(REMEMBER_PREF_KEY) !== "0";
+        const savedEmail = localStorage.getItem(REMEMBERED_EMAIL_KEY);
+        if (savedEmail) setEmail(savedEmail);
+        const vol = parseFloat(localStorage.getItem("solo-volume") || "0.5");
+        if (!Number.isNaN(vol)) setVolume(Math.min(1, Math.max(0, vol)));
+        const sfxPref = localStorage.getItem("solo-sfx") !== "0";
+        setSfxOn(sfxPref); setSfxEnabled(sfxPref);
+        // Music preference remembered, but playback starts on first interaction (autoplay-safe)
+        if (localStorage.getItem("solo-music") === "1") setMusicOn(true);
+        setNotifEmergency(localStorage.getItem("solo-notif-emergency") !== "0");
+        setNotifDaily(localStorage.getItem("solo-notif-daily") === "1");
+        setDailyTime(localStorage.getItem("solo-notif-daily-time") || "08:00");
+      } catch {}
+      setRemember(rememberPref); rememberRef.current = rememberPref;
+      const client = getSupabase(rememberPref);
+      if (client) {
+        const { data } = await client.auth.getSession();
         if (data.session?.user) {
           setUser(data.session.user);
-          const { data: row } = await supabase!.from("player_state").select("state").eq("user_id", data.session.user.id).maybeSingle();
+          const { data: row } = await client.from("player_state").select("state").eq("user_id", data.session.user.id).maybeSingle();
           if (row?.state) st = { ...fresh(), ...row.state };
         }
-        supabase!.auth.onAuthStateChange((_e, session) => setUser(session?.user ?? null));
+        client.auth.onAuthStateChange((_e, session) => setUser(session?.user ?? null));
       }
       if (st) {
         // midnight Asia/Kolkata rollover
@@ -281,6 +350,105 @@ export default function Page() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  /* ---- keyboard shortcuts 1-6 + autoplay-safe music resume ---- */
+  useEffect(() => {
+    const tabs = ["home", "quests", "inventory", "shop", "monsters", "progress"];
+    const onKey = (e: KeyboardEvent) => {
+      const el = document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;
+      const idx = ["1", "2", "3", "4", "5", "6"].indexOf(e.key);
+      if (idx >= 0) { setTab(tabs[idx]); sfx("click"); }
+    };
+    const resumeMusic = () => {
+      try { if (localStorage.getItem("solo-music") === "1") setMusic(true, parseFloat(localStorage.getItem("solo-volume") || "0.5")); } catch {}
+      window.removeEventListener("pointerdown", resumeMusic);
+      window.removeEventListener("keydown", resumeMusic);
+    };
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+    if ("Notification" in window) setNotifPerm(Notification.permission);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", resumeMusic);
+    window.addEventListener("keydown", resumeMusic);
+    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("pointerdown", resumeMusic); window.removeEventListener("keydown", resumeMusic); };
+  }, []);
+  async function fireNotification(title: string, body: string, tag: string) {
+    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    try {
+      const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
+      if (reg) await reg.showNotification(title, { body, tag, icon: "/icon.svg", badge: "/icon.svg" });
+      else new Notification(title, { body, tag, icon: "/icon.svg" });
+    } catch { try { new Notification(title, { body, tag }); } catch {} }
+  }
+  async function enableNotifications() {
+    if (!("Notification" in window)) { showToast("NOTIFICATIONS NOT SUPPORTED IN THIS BROWSER."); return; }
+    const perm = await Notification.requestPermission();
+    setNotifPerm(perm);
+    if (perm === "granted") {
+      sfx("open");
+      await fireNotification("⚔️ THE SYSTEM", "Notifications enabled, Player. Emergency quests will not escape you.", "solo-welcome");
+      showToast("🔔 NOTIFICATIONS ENABLED");
+    } else showToast("NOTIFICATIONS BLOCKED — ENABLE THEM IN BROWSER SITE SETTINGS.");
+  }
+  /* Reminder scheduler: checks every 30s while the app is open.
+     Emergency spawn, 2h-before-midnight and 30-min-before-midnight warnings,
+     plus an optional daily quest reminder at the chosen IST time. */
+  const stateRef = useRef(s); stateRef.current = s;
+  useEffect(() => {
+    const check = () => {
+      if (!("Notification" in window) || Notification.permission !== "granted") return;
+      const st = stateRef.current;
+      if (!st.awakened) return;
+      const now = new Date();
+      const ist = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false }).format(now);
+      const [hh, mm] = ist.split(":").map(Number);
+      const mins = hh * 60 + mm;
+      const date = istDate(now);
+      const once = (key: string, title: string, body: string) => {
+        try {
+          if (localStorage.getItem(key) === date) return;
+          localStorage.setItem(key, date);
+        } catch {}
+        fireNotification(title, body, key);
+      };
+      const emgHour = 9 + Math.floor(seedRand(date + "hour")() * 11);
+      const emg = pick(EMERGENCY, date + "emg");
+      if (notifEmergency && st.emergencyDone !== date) {
+        if (mins >= emgHour * 60) once("solo-notif-emg-spawn", "🚨 EMERGENCY QUEST", `${emg.title} — ${emg.desc} Deadline: midnight IST.`);
+        if (mins >= 22 * 60) once("solo-notif-emg-2h", "🚨 EMERGENCY QUEST — 2 HOURS LEFT", `${emg.title} expires at midnight IST, Player.`);
+        if (mins >= 23 * 60 + 30) once("solo-notif-emg-30m", "⚠️ 30 MINUTES TO PENALTY", `${emg.title} — finish it now or face the penalty quest.`);
+      }
+      if (notifDaily) {
+        const [dh, dm] = dailyTime.split(":").map(Number);
+        if (mins >= dh * 60 + dm && mins < dh * 60 + dm + 60)
+          once("solo-notif-daily-sent", "⚔️ DAILY QUESTS ISSUED", `New quests await, Player. Daily cleared so far: ${st.doneDaily.length}. ARISE.`);
+      }
+    };
+    check();
+    const id = setInterval(check, 30000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notifEmergency, notifDaily, dailyTime]);
+  function toggleMusic() {
+    const next = !musicOn; setMusicOn(next);
+    try { localStorage.setItem("solo-music", next ? "1" : "0"); } catch {}
+    setMusic(next, volume);
+    if (next) showToast("🎵 SYSTEM THEME: ON — CONQUER, PLAYER.");
+  }
+  function changeVolume(v: number) {
+    setVolume(v); setMusicVolume(v);
+    try { localStorage.setItem("solo-volume", String(v)); } catch {}
+  }
+  function toggleSfx() {
+    const next = !sfxOn; setSfxOn(next); setSfxEnabled(next);
+    try { localStorage.setItem("solo-sfx", next ? "1" : "0"); } catch {}
+    if (next) sfx("open");
+  }
+  function claimDailyBonus() {
+    if (s.lastLoginBonus === today) return;
+    const { next, exp, gold } = grant({ ...s, lastLoginBonus: today }, 30, 50);
+    persist(next); setBurstKey(Date.now()); sfx("coin");
+    showToast(`🎁 DAILY LOGIN BONUS · +${exp} EXP · +${gold} GOLD`);
+  }
   /* ---- actions ---- */
   function completeQuest(q: Quest, kind: string, fraction = 1) {
     if (s.penalty && q.id !== "penalty") { showToast("⚠️ PENALTY QUEST ACTIVE — clear it first, Player."); return; }
@@ -296,12 +464,12 @@ export default function Page() {
     const { next, exp: e2, gold: g2 } = grant(base, exp, gold, q.stat);
     logHistory(next, 0, 0, kind === "daily" ? 1 : 0);
     next.fatigue = Math.min(100, next.fatigue + (q.stat === "STR" ? 12 : 5));
-    persist(next);
+    persist(next); setBurstKey(Date.now()); sfx("quest");
     showToast(`QUEST COMPLETE · +${e2} EXP · +${g2} GOLD`);
   }
   function completeEmergency() {
     const { next, exp, gold } = grant({ ...s, emergencyDone: today }, emergency.exp, emergency.gold, emergency.stat);
-    persist(next); showToast(`🚨 EMERGENCY QUEST CLEARED · +${exp} EXP · +${gold} GOLD`);
+    persist(next); setBurstKey(Date.now()); sfx("quest"); showToast(`🚨 EMERGENCY QUEST CLEARED · +${exp} EXP · +${gold} GOLD`);
   }
   function clearPenalty() {
     const { next } = grant({ ...s, penalty: false }, 0, 0);
@@ -316,7 +484,7 @@ export default function Page() {
       addItem(base as State, { id: "bansuri", name: "Krishna's Bansuri", icon: "🪈", rarity: "legendary", desc: "Equipment: +15% AGI EXP.", kind: "equipment", sell: 300 });
     }
     const { next, exp } = grant(base, stage.exp, 100, "AGI");
-    persist(next); showToast(`🎵 SIDE QUEST: ${stage.title} · +${exp} EXP`);
+    persist(next); setBurstKey(Date.now()); sfx("quest"); showToast(`🎵 SIDE QUEST: ${stage.title} · +${exp} EXP`);
   }
   function openBox() {
     const inv = s.inventory.map((i) => ({ ...i }));
@@ -335,12 +503,12 @@ export default function Page() {
     if (roll < 0.18) {
       const coins = 50 + Math.floor(Math.random() * 100);
       const { next } = grant({ ...s, inventory: inv.filter((i) => i.qty > 0) }, 0, coins);
-      persist(next); showToast(`🎁 BOX OPENED · +${coins} GOLD COINS`); return;
+      persist(next); setBurstKey(Date.now()); sfx("coin"); showToast(`🎁 BOX OPENED · +${coins} GOLD COINS`); return;
     }
     const reward = rewards[Math.floor(Math.random() * rewards.length)];
     const base = { ...s, inventory: inv.filter((i) => i.qty > 0) };
     addItem(base as State, reward);
-    persist(base); showToast(`🎁 BOX OPENED · ${reward.icon} ${reward.name}`);
+    persist(base); setBurstKey(Date.now()); sfx("open"); showToast(`🎁 BOX OPENED · ${reward.icon} ${reward.name}`);
   }
   function useItem(item: Item) {
     const inv = s.inventory.map((i) => ({ ...i }));
@@ -360,7 +528,7 @@ export default function Page() {
     if (s.gold < price) { showToast("NOT ENOUGH GOLD, PLAYER."); return; }
     const base = { ...s, gold: s.gold - price, inventory: s.inventory.map((i) => ({ ...i })) };
     addItem(base as State, item);
-    persist(base); showToast(`PURCHASED ${item.icon} ${item.name} · -${price} GOLD`);
+    persist(base); sfx("coin"); showToast(`PURCHASED ${item.icon} ${item.name} · -${price} GOLD`);
   }
   function sell(item: Item) {
     const inv = s.inventory.map((i) => ({ ...i }));
@@ -400,30 +568,37 @@ export default function Page() {
     }
     const won = mhp <= 0;
     setBattle({ m, log: [], php, mhp: Math.max(0, mhp), over: false });
-    log.forEach((line, i) => setTimeout(() => setBattle((b) => b ? { ...b, log: [...b.log, line], over: i === log.length - 1 } : b), 450 * (i + 1)));
+    log.forEach((line, i) => setTimeout(() => { if (i > 0) sfx(line.includes("CRITICAL") ? "crit" : "hit"); setBattle((b) => b ? { ...b, log: [...b.log, line], over: i === log.length - 1 } : b); }, 450 * (i + 1)));
     setTimeout(() => {
       const base: State = { ...s, mp: s.mp - 20, fatigue: Math.min(100, s.fatigue + 15), fightsToday: s.fightsToday + (m.boss ? 0 : 1), bossWeek: m.boss ? wk + m.id : s.bossWeek, wins: s.wins + (won ? 1 : 0), losses: s.losses + (won ? 0 : 1), inventory: s.inventory.map((i) => ({ ...i })) };
       if (won) {
         addItem(base, { id: "drop-" + m.id, name: m.drop, icon: "💎", rarity: m.boss ? "epic" : "rare", desc: `Dropped by ${m.name}. Sell in Shop.`, kind: "material", sell: Math.round(m.gold * 0.8) });
         if (Math.random() < 0.25) addItem(base, { id: "essence", name: "Shadow Essence", icon: "🌑", rarity: "epic", desc: "10 = extract a bonus shadow early.", kind: "material", sell: 60 });
         const { next, exp, gold } = grant(base, m.exp, m.gold, "STR");
-        persist(next); showToast(`🏆 VICTORY · +${exp} EXP · +${gold} GOLD · DROP: ${m.drop}`);
+        persist(next); setBurstKey(Date.now()); sfx("levelup"); showToast(`🏆 VICTORY · +${exp} EXP · +${gold} GOLD · DROP: ${m.drop}`);
       } else {
         base.hp = Math.max(20, s.hp - 30);
-        persist(base); showToast("DEFEATED. Fatigue rises — but no EXP lost. Rise again, Player.");
+        persist(base); sfx("error"); showToast("DEFEATED. Fatigue rises — but no EXP lost. Rise again, Player.");
       }
     }, 450 * (log.length + 1));
   }
   async function auth(mode: string) {
-    if (!supabase) return;
-    const fn = mode === "up" ? supabase!.auth.signUp.bind(supabase!.auth) : supabase!.auth.signInWithPassword.bind(supabase!.auth);
-    const { data, error } = await fn({ email, password });
-    if (error) { showToast("⚠️ " + error.message); return; }
+    const client = getSupabase(remember);
+    if (!client) return;
+    rememberRef.current = remember;
+    try {
+      localStorage.setItem(REMEMBER_PREF_KEY, remember ? "1" : "0");
+      if (remember && email.trim()) localStorage.setItem(REMEMBERED_EMAIL_KEY, email.trim());
+      if (!remember) localStorage.removeItem(REMEMBERED_EMAIL_KEY);
+    } catch {}
+    const fn = mode === "up" ? client.auth.signUp.bind(client.auth) : client.auth.signInWithPassword.bind(client.auth);
+    const { data, error } = await fn({ email: email.trim(), password });
+    if (error) { sfx("error"); showToast("⚠️ " + error.message); return; }
     if (data.user) {
-      setUser(data.user);
-      const { data: row } = await supabase!.from("player_state").select("state").eq("user_id", data.user.id).maybeSingle();
+      setUser(data.user); sfx("open"); setBurstKey(Date.now());
+      const { data: row } = await client.from("player_state").select("state").eq("user_id", data.user.id).maybeSingle();
       if (row?.state) { setS({ ...fresh(), ...row.state }); showToast("PLAYER RECORD LOADED FROM THE SYSTEM."); }
-      else { await supabase!.from("player_state").upsert({ user_id: data.user.id, player_name: s.name, state: s }); showToast("PLAYER RECORD SAVED TO THE SYSTEM."); }
+      else { await client.from("player_state").upsert({ user_id: data.user.id, player_name: s.name, state: s }); showToast("PLAYER RECORD SAVED TO THE SYSTEM."); }
     } else showToast("CHECK YOUR EMAIL TO CONFIRM, PLAYER.");
   }
   const doneCount = s.doneDaily.length;
@@ -439,11 +614,14 @@ export default function Page() {
   if (!loaded) return <main><p className="sys">&gt;_ SYSTEM INITIALIZATION…</p></main>;
   return (
     <div className={theme}>
-      {Array.from({ length: 14 }).map((_, i) => <span key={i} className="particle" style={{ left: `${(i * 71) % 100}%`, animationDelay: `${i * 0.7}s` }} />)}
+      {Array.from({ length: Math.min(46, 12 + s.level) }).map((_, i) => <span key={i} className="particle" style={{ left: `${(i * 71) % 100}%`, animationDelay: `${(i % 14) * 0.7}s`, animationDuration: `${Math.max(4.5, 10 - s.level * 0.05)}s`, width: 3 + (i % 3) + (s.level >= 50 ? 2 : 0), height: 3 + (i % 3) + (s.level >= 50 ? 2 : 0), opacity: 0.35 + Math.min(0.6, s.level / 120) }} />)}
+      <div className="scan-sweep" aria-hidden="true" />
+      <Burst burstKey={burstKey} />
       {toast && <div className="toast">{toast}</div>}
       {levelUp > 0 && (
-        <div className="modal" onClick={() => setLevelUp(0)}>
-          <div className="panel">
+        <div className="modal cinematic" onClick={() => setLevelUp(0)}>
+          <div className="rays" aria-hidden="true" />
+          <div className="panel levelup-panel">
             <p className="sys">System Notification</p>
             <div className="levelup">LEVEL UP!</div>
             <h2>LV.{levelUp} · {rankOf(levelUp).rank}-RANK · {rankOf(levelUp).title}</h2>
@@ -455,17 +633,28 @@ export default function Page() {
       )}
       <main>
         <p className="sys">&gt;_ THE SYSTEM // PLAYER HUD {supabaseConfigured ? (user ? "· CLOUD RECORD SYNCED" : "· CLOUD AVAILABLE") : "· SIMULATION MODE — DATA STAYS IN THIS BROWSER"}</p>
+        <div className="audiobar" role="group" aria-label="Music and sound controls">
+          <button className={"btn ghost small-btn" + (musicOn ? " glow-on" : "")} onClick={toggleMusic} aria-pressed={musicOn}>
+            {musicOn ? "🎵 MUSIC ON" : "🎵 MUSIC OFF"}
+          </button>
+          <span className="eq" aria-hidden="true">{[0,1,2,3,4].map((i) => <i key={i} className={musicOn ? "playing" : ""} style={{ animationDelay: `${i * 0.13}s` }} />)}</span>
+          <label className="vol-label">VOL
+            <input type="range" min={0} max={100} value={Math.round(volume * 100)} onChange={(e) => changeVolume(Number(e.target.value) / 100)} aria-label="Music volume" />
+          </label>
+          <button className="btn ghost small-btn" onClick={toggleSfx} aria-pressed={sfxOn}>{sfxOn ? "🔊 SFX ON" : "🔇 SFX OFF"}</button>
+          <span className="muted small keys-hint">Keys 1–6 switch tabs</span>
+        </div>
         {!s.awakened ? (
           <Onboarding s={s} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
         ) : (
-          <>
+          <div key={tab} className="page-enter">
             {tab === "home" && (
               <>
-                <div className="spread"><h1>{s.avatar} {s.name}</h1><span className="badge gold">🪙 {s.gold} GOLD</span></div>
+                <div className="spread"><h1>{s.avatar} {s.name}</h1><span className="badge gold">🪙 <CountUp value={s.gold} /> GOLD</span></div>
                 <p className="sys">{rank}-RANK · {title} · 🔥 {s.streak} DAY STREAK · {today} (Asia/Kolkata)</p>
                 <div className="panel" style={{ textAlign: "center" }}>
                   <div className="diamond"><div><span className="sys">LEVEL</span><b>{s.level}</b></div></div>
-                  <p>EXP {s.exp} / {expNeed(s.level)}</p>
+                  <p>EXP <CountUp value={s.exp} /> / {expNeed(s.level)}</p>
                   <div className="bar"><i style={{ width: `${Math.min(100, (s.exp / expNeed(s.level)) * 100)}%` }} /></div>
                   <div className="grid" style={{ marginTop: 14, textAlign: "left" }}>
                     <div>HP {s.hp}/100<div className="bar hp"><i style={{ width: s.hp + "%" }} /></div></div>
@@ -473,14 +662,45 @@ export default function Page() {
                     <div>{s.level >= 100 ? "Black Heart" : "Fatigue"} {s.fatigue}/100<div className="bar fatigue"><i style={{ width: s.fatigue + "%" }} /></div></div>
                   </div>
                 </div>
+                {s.lastLoginBonus !== today && (
+                  <div className="panel bonus-panel">
+                    <p className="sys">🎁 Daily Login Bonus</p>
+                    <h2>THE SYSTEM REWARDS YOUR RETURN</h2>
+                    <p className="muted">Claim +30 EXP · +50 GOLD for showing up today, Player.</p>
+                    <button className="btn gold claim-btn" onClick={claimDailyBonus}>🎁 CLAIM BONUS</button>
+                  </div>
+                )}
                 <div className="panel"><p className="sys">&gt;_ System Message</p><p>{systemMsg}</p>
                   <p className="muted small">Daily quests: {doneCount}/{daily.length} · Emergency quest spawns ~{emergencyHour}:00 IST · Calibration: {s.calibration}</p>
                   <div className="row">
                     <button className="btn" onClick={() => setTab("quests")}>{s.level >= 50 ? "ARISE — VIEW QUESTS" : "ACCEPT QUEST"}</button>
-                    <button className="btn ghost" onClick={async () => {
-                      if ("Notification" in window) { const p = await Notification.requestPermission(); showToast(p === "granted" ? "🔔 NOTIFICATIONS ENABLED" : "NOTIFICATIONS BLOCKED IN BROWSER SETTINGS"); }
-                      else showToast("NOTIFICATIONS NOT SUPPORTED HERE");
-                    }}>🔔 Enable Alerts</button>
+<button className="btn ghost" onClick={enableNotifications}>🔔 {notifPerm === "granted" ? "Alerts On" : "Enable Alerts"}</button>
+                  </div>
+                </div>
+                <div className="panel notif-panel">
+                  <p className="sys">🔔 System Notifications · Permission: {notifPerm}</p>
+                  <h2>EMERGENCY QUEST ALERTS</h2>
+                  <p className="muted small">
+                    Get alerted when an emergency quest spawns, again 2 hours and 30 minutes before the midnight IST deadline,
+                    plus an optional daily quest reminder. Honest note: alerts fire while the app (or installed PWA) is open —
+                    true closed-app push needs a push server, which is a future upgrade. Install tip: browser menu → “Add to Home Screen”.
+                  </p>
+                  <div className="row">
+                    <button className="btn gold" onClick={enableNotifications}>
+                      {notifPerm === "granted" ? "🔔 Notifications Enabled" : notifPerm === "denied" ? "🔕 Blocked — check site settings" : "🔔 Enable Notifications"}
+                    </button>
+                    <label className="remember-row">
+                      <input type="checkbox" checked={notifEmergency} onChange={(e) => { setNotifEmergency(e.target.checked); try { localStorage.setItem("solo-notif-emergency", e.target.checked ? "1" : "0"); } catch {} }} />
+                      <span className="remember-box" aria-hidden="true">{notifEmergency ? "✓" : ""}</span> Emergency quest alerts
+                    </label>
+                    <label className="remember-row">
+                      <input type="checkbox" checked={notifDaily} onChange={(e) => { setNotifDaily(e.target.checked); try { localStorage.setItem("solo-notif-daily", e.target.checked ? "1" : "0"); } catch {} }} />
+                      <span className="remember-box" aria-hidden="true">{notifDaily ? "✓" : ""}</span> Daily quest reminder
+                    </label>
+                    <label className="vol-label">AT (IST)
+                      <input type="time" value={dailyTime} style={{ width: 130, margin: 0 }}
+                        onChange={(e) => { setDailyTime(e.target.value); try { localStorage.setItem("solo-notif-daily-time", e.target.value); } catch {} }} />
+                    </label>
                   </div>
                 </div>
                 <div className="grid">
@@ -490,7 +710,7 @@ export default function Page() {
                       <div className="statrow" key={k}>
                         <b>{k}{k === "CHA" && s.level < 10 ? " 🔒" : ""}</b>
                         <div className="bar"><i style={{ width: Math.min(100, s.stats[k]) + "%" }} /></div>
-                        <span>{s.stats[k]}</span>
+                        <span><CountUp value={s.stats[k]} /></span>
                         <button className="btn ghost" disabled={s.statPoints <= 0 || (k === "CHA" && s.level < 10)} onClick={() => allocate(k)}>+</button>
                       </div>
                     ))}
@@ -514,11 +734,26 @@ export default function Page() {
                     {supabaseConfigured ? (
                       user ? <>
                         <p className="small">☁️ Synced as {user.email}. Progress follows you on any device.</p>
-                        <button className="btn ghost" onClick={async () => { await supabase?.auth.signOut(); setUser(null); showToast("SIGNED OUT. Local record remains."); }}>Sign Out</button>
+                        <button className="btn ghost" onClick={async () => { const c = getSupabase(rememberRef.current); if (user?.email) setEmail(user.email); await c?.auth.signOut(); setUser(null); sfx("click"); showToast("SIGNED OUT. Email remembered for easy re-login."); }}>Sign Out</button>
                       </> : <>
                         <p className="small muted">Sign in to sync across devices. Without it, data stays in this browser.</p>
-                        <label>Email</label><input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
-                        <label>Password</label><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 8 chars" />
+                        <label>Email</label>
+                        <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
+                        <label>Password</label>
+                        <div className="pw-wrap">
+                          <input type={showPw ? "text" : "password"} autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 8 chars"
+                            onKeyDown={(e) => { if (e.key === "Enter") auth("in"); }} />
+                          <button type="button" className="pw-eye" onClick={() => setShowPw(!showPw)}
+                            aria-label={showPw ? "Hide password" : "Show password"} aria-pressed={showPw} title={showPw ? "Hide password" : "Show password"}>
+                            {showPw ? "🙈" : "👁️"}
+                          </button>
+                        </div>
+                        <label className="remember-row">
+                          <input type="checkbox" checked={remember} onChange={(e) => { setRemember(e.target.checked); rememberRef.current = e.target.checked; try { localStorage.setItem(REMEMBER_PREF_KEY, e.target.checked ? "1" : "0"); } catch {} }} />
+                          <span className="remember-box" aria-hidden="true">{remember ? "✓" : ""}</span>
+                          Remember me — stay signed in on this device
+                        </label>
+                        <p className="muted small">{remember ? "Session persists after closing the browser; email is remembered for easy re-login." : "Session-only: you will be signed out when this browser closes."}</p>
                         <div className="row"><button className="btn" onClick={() => auth("in")}>Sign In</button><button className="btn ghost" onClick={() => auth("up")}>Register</button></div>
                       </>
                     ) : <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
@@ -553,8 +788,9 @@ export default function Page() {
                 <div className="tabs">
                   {["daily", "weekly", "monthly", "flute"].map((t) => <button key={t} className={"tab" + (qtab === t ? " on" : "")} onClick={() => setQtab(t)}>{t === "flute" ? "🎵 Flute Side Quest" : t}</button>)}
                 </div>
+                <div key={qtab} className="page-enter">
                 {qtab === "flute" ? (
-                  <div className="grid">
+                  <div className="grid stagger">
                     {FLUTE.map((f, i) => (
                       <div key={f.title} className={"panel" + (i < s.fluteStage ? " done" : "")}>
                         <p className="sys">Stage {i + 1} · +{f.exp} EXP + Box</p>
@@ -565,7 +801,7 @@ export default function Page() {
                     ))}
                   </div>
                 ) : (
-                  <div className="grid">
+                  <div className="grid stagger">
                     {(qtab === "daily" ? daily : qtab === "weekly" ? WEEKLY : MONTHLY).map((q) => {
                       const done = (qtab === "daily" ? s.doneDaily : qtab === "weekly" ? s.doneWeekly : s.doneMonthly).includes(q.id);
                       return (
@@ -583,6 +819,7 @@ export default function Page() {
                     })}
                   </div>
                 )}
+                </div>
                 {qtab === "daily" && <p className="muted small">All daily quests complete = +50 EXP / +50 gold bonus. Safety: partial credit always; stop if pain or dizziness.</p>}
               </>
             )}
@@ -590,7 +827,7 @@ export default function Page() {
               <>
                 <h1>INVENTORY</h1><p className="sys">🪙 {s.gold} GOLD · Tap to use / equip</p>
                 {s.inventory.length === 0 && <div className="panel"><p>Empty. Complete quests, level up and defeat monsters to earn drops, Player.</p></div>}
-                <div className="grid">
+                <div className="grid stagger">
                   {s.inventory.map((i) => (
                     <div key={i.id} className={`panel rarity-${i.rarity}`}>
                       <h3>{i.icon} {i.name} ×{i.qty} {i.equipped && <span className="badge gold">EQUIPPED</span>}</h3>
@@ -605,7 +842,7 @@ export default function Page() {
               <>
                 <h1>SHOP</h1><p className="sys">🪙 {s.gold} GOLD · Daily deals rotate by date · No buy-back. The System is ruthless.</p>
                 <h2>ITEMS</h2>
-                <div className="grid">
+                <div className="grid stagger">
                   {SHOP.map((i) => {
                     const deal = pick(SHOP, today + "deal").id === i.id;
                     const price = Math.round((PRICES[i.id] || 100) * (deal ? 0.7 : 1));
@@ -641,13 +878,14 @@ export default function Page() {
                 <h1>MONSTERS & BOSSES</h1>
                 <p className="sys">Fights cost 20 MP · {s.fightsToday}/5 daily fights · Wins {s.wins} · Losses {s.losses} · Losing costs fatigue, never EXP</p>
                 {battle && (
-                  <div className="panel">
+                  <div className="panel battle-panel" key={battle.log.length}>
                     <h2>{battle.m.icon} {battle.m.name}</h2>
-                    {battle.log.map((l, i) => <p key={i} className="small">{l}</p>)}
+                    {battle.log.length > 1 && (() => { const last = battle.log[battle.log.length - 1]; const dmg = last.match(/(\d+)( CRITICAL)?/); return dmg ? <span className={"dmg-float" + (last.includes("CRITICAL") ? " crit" : "")} key={battle.log.length}>-{dmg[1]}{last.includes("CRITICAL") ? " CRIT!" : ""}</span> : null; })()}
+                    {battle.log.map((l, i) => <p key={i} className={"small battle-line" + (l.includes("CRITICAL") ? " crit-line" : "")}>{l}</p>)}
                     {battle.over && <button className="btn" onClick={() => setBattle(null)}>Close</button>}
                   </div>
                 )}
-                <div className="grid">
+                <div className="grid stagger">
                   {MONSTERS.map((m) => (
                     <div key={m.id} className={"panel" + (s.level < m.minLvl ? " done" : "")}>
                       <span className={"badge " + (m.boss ? "danger" : "")}>{m.rank}-RANK{m.boss ? " BOSS" : ""}</span>
@@ -662,13 +900,13 @@ export default function Page() {
               </>
             )}
             {tab === "progress" && <Progress s={s} />}
-          </>
+          </div>
         )}
       </main>
       {s.awakened && (
         <nav className="bottom">
           {[["home", "🏠 Home"], ["quests", "⚔️ Quests"], ["inventory", "🎒 Items"], ["shop", "🛒 Shop"], ["monsters", "👹 Fight"], ["progress", "📈 Growth"]].map(([k, label]) => (
-            <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}</button>
+            <button key={k} className={tab === k ? "on" : ""} onClick={() => { setTab(k); sfx("click"); }}>{label}</button>
           ))}
         </nav>
       )}

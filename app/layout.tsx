@@ -1,10 +1,15 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "THE SYSTEM // Player HUD",
   description: "Solo Levelling System — daily quests, levels, monsters and rewards. ARISE.",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: { capable: true, statusBarStyle: "black-translucent", title: "Solo System" },
+  icons: { icon: "/icon.svg", apple: "/icon.svg" },
 };
+
+export const viewport: Viewport = { themeColor: "#020610" };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
