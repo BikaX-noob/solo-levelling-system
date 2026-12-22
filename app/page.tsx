@@ -1,0 +1,800 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { supabase, supabaseConfigured } from "@/lib/supabase";
+
+/* ============================== Types ============================== */
+type Stat = "STR" | "AGI" | "INT" | "VIT" | "CHA";
+type Item = { id: string; name: string; icon: string; rarity: string; desc: string; qty: number; kind: string; sell: number; equipped?: boolean };
+type Quest = { id: string; title: string; desc: string; stat: Stat; exp: number; gold: number };
+type Log = { date: string; exp: number; gold: number; done: number; total: number };
+type State = {
+  awakened: boolean; name: string; avatar: string; timezone: string; goals: string[];
+  calibration: string; level: number; exp: number; gold: number; statPoints: number;
+  stats: Record<Stat, number>; hp: number; mp: number; fatigue: number;
+  streak: number; lastDate: string; weekKey: string; monthKey: string;
+  doneDaily: string[]; doneWeekly: string[]; doneMonthly: string[]; emergencyDone: string;
+  fluteStage: number; inventory: Item[]; titles: string[]; history: Log[];
+  fightsToday: number; bossWeek: string; wins: number; losses: number;
+  penalty: boolean; expBoostUntil: string; focusUntil: string; redeemed: string[];
+};
+const GOALS = [
+  "Fit body + time to study & partner", "Unstoppable study mastery", "Learn flute (side quest)",
+  "Discipline & honesty to myself", "A better life", "Avoid junk food & bad habits",
+  "Mental peace", "Proper diet",
+];
+const fresh = (): State => ({
+  awakened: false, name: "Bikash Kalita", avatar: "⚔️", timezone: "Asia/Kolkata", goals: [...GOALS],
+  calibration: "HARDCORE", level: 1, exp: 0, gold: 50, statPoints: 0,
+  stats: { STR: 10, AGI: 10, INT: 10, VIT: 10, CHA: 10 }, hp: 100, mp: 100, fatigue: 0,
+  streak: 0, lastDate: "", weekKey: "", monthKey: "",
+  doneDaily: [], doneWeekly: [], doneMonthly: [], emergencyDone: "",
+  fluteStage: 0, inventory: [], titles: ["Weakest Hunter"], history: [],
+  fightsToday: 0, bossWeek: "", wins: 0, losses: 0,
+  penalty: false, expBoostUntil: "", focusUntil: "", redeemed: [],
+});
+const expNeed = (lvl: number) => 100 + (lvl - 1) * 40;
+function rankOf(lvl: number) {
+  if (lvl >= 100) return { rank: "MONARCH", title: "Shadow Monarch", theme: "theme-monarch" };
+  if (lvl >= 50) return { rank: "S", title: "Shadow Lord", theme: "theme-shadowlord" };
+  if (lvl >= 25) return { rank: "B", title: "Necromancer", theme: "theme-necromancer" };
+  if (lvl >= 10) return { rank: "D", title: "Player", theme: "theme-player" };
+  return { rank: "E", title: "Weakest Hunter", theme: "theme-weak" };
+}
+const SHADOWS = [
+  { name: "Igris", lvl: 10, icon: "🗡️", bonus: "+5% EXP" },
+  { name: "Tank", lvl: 25, icon: "🐻", bonus: "+10% gold" },
+  { name: "Beru", lvl: 50, icon: "🐜", bonus: "+10% EXP, ARISE" },
+  { name: "Kaisel", lvl: 100, icon: "🐉", bonus: "Monarch's mount" },
+  { name: "???", lvl: 999, icon: "❓", bonus: "Mystery slot" },
+];
+/* ============================== Quest pools ============================== */
+const POOLS: Record<string, Quest[]> = {
+  STR: [
+    { id: "walk", title: "30-Minute Walk", desc: "Brisk walk. No phone scrolling.", stat: "STR", exp: 25, gold: 15 },
+    { id: "stairs", title: "Stair Climbs", desc: "10 rounds of stairs, steady pace.", stat: "STR", exp: 25, gold: 15 },
+    { id: "plank", title: "Plank Hold", desc: "3 sets, hold as long as form stays clean.", stat: "STR", exp: 25, gold: 15 },
+    { id: "mobility", title: "Mobility & Stretch", desc: "15 minutes full-body mobility.", stat: "STR", exp: 25, gold: 15 },
+    { id: "skip", title: "Skip Rope", desc: "10 minutes total, broken into sets.", stat: "STR", exp: 25, gold: 15 },
+  ],
+  INT: [
+    { id: "revise", title: "Revise Yesterday", desc: "Re-read and recall yesterday's notes.", stat: "INT", exp: 25, gold: 15 },
+    { id: "problems", title: "10 Problems", desc: "Solve 10 study problems, no shortcuts.", stat: "INT", exp: 25, gold: 15 },
+    { id: "feynman", title: "Feynman Teach-Back", desc: "Teach one concept aloud like a professor.", stat: "INT", exp: 25, gold: 15 },
+    { id: "petro", title: "Petroleum Reading", desc: "5 pages of a petroleum text. ASP/EOR counts double in spirit.", stat: "INT", exp: 25, gold: 15 },
+    { id: "flash", title: "Flashcard Assault", desc: "30 flashcards, formulas and definitions.", stat: "INT", exp: 25, gold: 15 },
+  ],
+  AGI: [
+    { id: "sa", title: "Sa Practice", desc: "10 minutes clean Sa, steady breath.", stat: "AGI", exp: 25, gold: 15 },
+    { id: "sargam", title: "Sargam Up-Down", desc: "Sa to Sa' and back, clean and slow.", stat: "AGI", exp: 25, gold: 15 },
+    { id: "alankar", title: "Alankar Set", desc: "One full alankar set at steady tempo.", stat: "AGI", exp: 25, gold: 15 },
+    { id: "record", title: "Record Practice", desc: "Record one practice clip and listen back.", stat: "AGI", exp: 25, gold: 15 },
+    { id: "phrase", title: "Learn a Phrase", desc: "Learn one new phrase of a song.", stat: "AGI", exp: 25, gold: 15 },
+  ],
+  VIT: [
+    { id: "meditate", title: "Mental Peace", desc: "10 minutes meditation / breathing. Gentle, no penalty.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "nojunk", title: "No Junk Today", desc: "Zero junk food. The Slime starves.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "water", title: "2L Water", desc: "Hydrate like a hunter, not a houseplant.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "protein", title: "Protein Every Meal", desc: "Dal, eggs, paneer, soya, milk/curd — every meal.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "fruitveg", title: "Fruit + Vegetables", desc: "One fruit; vegetables at lunch and dinner.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "nosugar", title: "No Sugary Drink", desc: "Water wins today.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "gratitude", title: "Gratitude Journal", desc: "3 honest lines. Truth to yourself.", stat: "VIT", exp: 25, gold: 15 },
+    { id: "sleep", title: "Early Sleep", desc: "In bed by your set time. Recovery is training.", stat: "VIT", exp: 25, gold: 15 },
+  ],
+  CHA: [
+    { id: "call", title: "Quality Call", desc: "20+ minute quality call with your partner.", stat: "CHA", exp: 25, gold: 15 },
+    { id: "message", title: "Thoughtful Message", desc: "Send a thoughtful message or photo.", stat: "CHA", exp: 25, gold: 15 },
+    { id: "planjan", title: "Plan the Date", desc: "Plan quality time together, January and beyond.", stat: "CHA", exp: 25, gold: 15 },
+    { id: "watch", title: "Watch Together", desc: "Watch something together, even from afar.", stat: "CHA", exp: 25, gold: 15 },
+    { id: "discipline", title: "Discipline Protocol", desc: "Wake on time, tidy desk, plan tomorrow in 5 minutes.", stat: "CHA", exp: 25, gold: 15 },
+  ],
+};
+const WEEKLY: Quest[] = [
+  { id: "w-streak", title: "5/7 Days Cleared", desc: "Complete daily quests on 5 of 7 days.", stat: "VIT", exp: 100, gold: 60 },
+  { id: "w-study", title: "Long Study Block", desc: "One 3-hour study block with breaks.", stat: "INT", exp: 100, gold: 60 },
+  { id: "w-mock", title: "Mock Test", desc: "One full mock / revision test.", stat: "INT", exp: 100, gold: 60 },
+  { id: "w-flute", title: "Clean Flute Recording", desc: "Full sargam/alankar set, clean, on recording.", stat: "AGI", exp: 100, gold: 60 },
+  { id: "w-partner", title: "Longer Date / Call", desc: "One longer quality-time session with your partner.", stat: "CHA", exp: 100, gold: 60 },
+  { id: "w-diet", title: "Clean-Diet Week", desc: "5/7 clean-diet days, junk max once, one meal-prep.", stat: "VIT", exp: 100, gold: 60 },
+  { id: "w-money", title: "Money Quest", desc: "Pitch one client, post one Short, or design practice.", stat: "CHA", exp: 100, gold: 80 },
+  { id: "w-boss", title: "Sunday Boss Quest", desc: "The week's hardest task, faced head-on.", stat: "STR", exp: 200, gold: 100 },
+];
+const MONTHLY: Quest[] = [
+  { id: "m-fit", title: "Fitness Milestone", desc: "50 push-ups in a day or a 5 km run.", stat: "STR", exp: 400, gold: 200 },
+  { id: "m-study", title: "Study Milestone", desc: "Finish a unit/subject or top a class test.", stat: "INT", exp: 400, gold: 200 },
+  { id: "m-flute", title: "Flute Milestone", desc: "Play one full simple song.", stat: "AGI", exp: 400, gold: 200 },
+  { id: "m-love", title: "Relationship Milestone", desc: "In-person date planned and done (January onwards).", stat: "CHA", exp: 400, gold: 200 },
+  { id: "m-money", title: "First ₹500", desc: "Earn your first ₹500 / first client.", stat: "CHA", exp: 400, gold: 250 },
+  { id: "m-diet", title: "21 Clean-Diet Days", desc: "21 clean days + learn 3 simple healthy recipes.", stat: "VIT", exp: 400, gold: 200 },
+  { id: "m-peace", title: "Peace Milestone", desc: "Meditation / journaling streak built.", stat: "VIT", exp: 400, gold: 200 },
+];
+const EMERGENCY: Quest[] = [
+  { id: "e-squats", title: "50 Squats NOW", desc: "Before midnight, Player.", stat: "STR", exp: 60, gold: 40 },
+  { id: "e-revise", title: "10-Minute Revision", desc: "Focused. Phone away.", stat: "INT", exp: 60, gold: 40 },
+  { id: "e-call", title: "Call Partner / Family", desc: "Real voice, real connection.", stat: "CHA", exp: 60, gold: 40 },
+  { id: "e-breath", title: "5-Minute Breathing Reset", desc: "Slow down to speed up.", stat: "VIT", exp: 60, gold: 40 },
+  { id: "e-walk", title: "Water + 10-Minute Walk", desc: "Move, Player.", stat: "STR", exp: 60, gold: 40 },
+  { id: "e-plan", title: "Write Tomorrow's Plan", desc: "5 lines. Future you says thanks.", stat: "INT", exp: 60, gold: 40 },
+  { id: "e-nophone", title: "No Phone 30 Minutes", desc: "Defeat the Distraction Imp.", stat: "VIT", exp: 60, gold: 40 },
+  { id: "e-help", title: "Help Someone", desc: "Home, hostel, anywhere. Be useful.", stat: "CHA", exp: 60, gold: 40 },
+];
+const FLUTE = [
+  { title: "First Breath", desc: "Clean Sa held 10 seconds.", exp: 100 },
+  { title: "Sargam Awakening", desc: "Sa to Sa' and back cleanly.", exp: 150 },
+  { title: "Alankar Path", desc: "5 alankars clean at steady tempo.", exp: 200 },
+  { title: "First Melody", desc: "Play one full simple song.", exp: 300 },
+  { title: "Raag Initiate", desc: "Raag Bhupali phrases.", exp: 400 },
+  { title: "Performer", desc: "Record and share a full piece.", exp: 600 },
+  { title: "Flute Mastery", desc: "Advanced raag + improvisation. Title: Bansuri Bard.", exp: 1500 },
+];
+const MONSTERS = [
+  { id: "slime", name: "Junk Food Slime", icon: "🍔", rank: "E", hp: 60, atk: 8, def: 2, exp: 30, gold: 25, minLvl: 1, drop: "Slime Core", boss: false },
+  { id: "imp", name: "Distraction Imp", icon: "📱", rank: "E", hp: 80, atk: 10, def: 3, exp: 40, gold: 30, minLvl: 1, drop: "Imp Fang", boss: false },
+  { id: "wraith", name: "Laziness Wraith", icon: "👻", rank: "D", hp: 140, atk: 14, def: 5, exp: 70, gold: 50, minLvl: 5, drop: "Wraith Essence", boss: false },
+  { id: "golem", name: "Procrastination Golem", icon: "🗿", rank: "D", hp: 220, atk: 16, def: 9, exp: 100, gold: 70, minLvl: 10, drop: "Golem Heart", boss: false },
+  { id: "shadow", name: "Self-Doubt Shadow", icon: "🌑", rank: "C", hp: 320, atk: 20, def: 10, exp: 150, gold: 100, minLvl: 18, drop: "Shadow Essence", boss: false },
+  { id: "dragon", name: "Exam Anxiety Dragon", icon: "🐲", rank: "B", hp: 520, atk: 26, def: 14, exp: 300, gold: 200, minLvl: 25, drop: "Dragon Scale", boss: true },
+  { id: "igris-boss", name: "Blood-Red Commander Igris", icon: "🩸", rank: "A", hp: 800, atk: 34, def: 18, exp: 500, gold: 350, minLvl: 40, drop: "Knight's Helm", boss: true },
+  { id: "beru-boss", name: "Ant King Beru", icon: "🐜", rank: "S", hp: 1300, atk: 44, def: 24, exp: 900, gold: 600, minLvl: 50, drop: "Ant King's Core", boss: true },
+  { id: "architect", name: "The Architect", icon: "👁️", rank: "S+", hp: 2200, atk: 58, def: 32, exp: 2000, gold: 1200, minLvl: 75, drop: "System Fragment", boss: true },
+];
+const SHOP: Omit<Item, "qty">[] = [
+  { id: "focus", name: "Focus Potion", icon: "🧪", rarity: "rare", desc: "Double INT quest EXP for 24h.", kind: "consumable", sell: 20 },
+  { id: "expboost", name: "EXP Boost", icon: "⚡", rarity: "rare", desc: "+50% all EXP for 24h.", kind: "consumable", sell: 25 },
+  { id: "shield", name: "Penalty Shield", icon: "🛡️", rarity: "epic", desc: "Blocks one penalty / protects streak.", kind: "consumable", sell: 40 },
+  { id: "rest", name: "Rest Token", icon: "🌙", rarity: "rare", desc: "One guilt-free rest day, streak safe.", kind: "consumable", sell: 30 },
+  { id: "elixir", name: "Recovery Elixir", icon: "💚", rarity: "rare", desc: "Fatigue reset, HP/MP restored.", kind: "consumable", sell: 20 },
+  { id: "box", name: "Random Reward Box", icon: "🎁", rarity: "epic", desc: "Open for a beneficial surprise.", kind: "box", sell: 35 },
+  { id: "gloves", name: "Hunter's Gloves", icon: "🧤", rarity: "rare", desc: "Equipment: +5% EXP.", kind: "equipment", sell: 60 },
+  { id: "boots", name: "Shadow Boots", icon: "🥾", rarity: "epic", desc: "Equipment: +8% EXP.", kind: "equipment", sell: 110 },
+  { id: "bansuri", name: "Krishna's Bansuri", icon: "🪈", rarity: "legendary", desc: "Equipment: +15% AGI EXP.", kind: "equipment", sell: 300 },
+];
+const PRICES: Record<string, number> = { focus: 80, expboost: 100, shield: 180, rest: 120, elixir: 70, box: 150, gloves: 250, boots: 450, bansuri: 1200 };
+const REAL_LIFE = [
+  { id: "treat", name: "Guilt-free treat meal", icon: "🍽️", price: 300 },
+  { id: "movie", name: "Movie with partner", icon: "🎬", price: 400 },
+  { id: "book", name: "New book", icon: "📚", price: 350 },
+  { id: "fluteacc", name: "Flute accessory", icon: "🪈", price: 500 },
+  { id: "design", name: "Design tool month", icon: "🎨", price: 600 },
+  { id: "restday", name: "Full rest day", icon: "🏖️", price: 800 },
+];
+/* ============================== Helpers ============================== */
+function seedRand(seed: string) { let h = 2166136261; for (let i = 0; i < seed.length; i++) { h ^= seed.charCodeAt(i); h = Math.imul(h, 16777619); } return () => { h = Math.imul(h ^ (h >>> 15), 2246822507); h ^= h >>> 13; return ((h >>> 0) % 10000) / 10000; }; }
+function pick<T>(arr: T[], seed: string): T { return arr[Math.floor(seedRand(seed)() * arr.length)]; }
+function istDate(d = new Date()) { return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(d); }
+function istHour() { return Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", hour12: false }).format(new Date())); }
+function weekKeyOf(dateStr: string) { const d = new Date(dateStr + "T00:00:00Z"); const day = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - day); return d.toISOString().slice(0, 10); }
+function grind(lvl: number, cal: string) {
+  const base = cal === "HARDCORE+" ? 40 : cal === "HARDCORE" ? 30 : 20;
+  const reps = Math.min(100, base + (lvl - 1) * 2);
+  const km = Math.min(10, 2 + Math.floor((lvl - 1) / 5));
+  return { reps, km };
+}
+
+/* ============================== App ============================== */
+export default function Page() {
+  const [s, setS] = useState<State>(fresh());
+  const [loaded, setLoaded] = useState(false);
+  const [tab, setTab] = useState("home");
+  const [qtab, setQtab] = useState("daily");
+  const [toast, setToast] = useState("");
+  const [levelUp, setLevelUp] = useState(0);
+  const [user, setUser] = useState<any>(null);
+  const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
+  const [battle, setBattle] = useState<{ m: any; log: string[]; php: number; mhp: number; over: boolean } | null>(null);
+  const saveTimer = useRef<any>(null);
+  const today = istDate(); const wk = weekKeyOf(today); const mk = today.slice(0, 7);
+  const { rank, title, theme } = rankOf(s.level);
+  const g = grind(s.level, s.calibration);
+
+  const daily: Quest[] = useMemo(() => [
+    { id: "grind", title: "Jinwoo Grind", desc: `${g.reps} push-ups · ${g.reps} sit-ups · ${g.reps} squats · ${g.km} km run/walk. Scaling to 100/100/100/10km. Stop if pain/dizziness.`, stat: "STR", exp: 25, gold: 20 },
+    { id: "study", title: "Study Session", desc: s.calibration === "HARDCORE+" ? "3 focused hours, phone away." : "2 focused hours, phone away.", stat: "INT", exp: 25, gold: 20 },
+    { id: "flute", title: "Flute Practice", desc: "20 minutes bansuri. Sa first, always.", stat: "AGI", exp: 25, gold: 20 },
+    pick(POOLS.STR, today + "str"), pick(POOLS.INT, today + "int"),
+    pick(POOLS.VIT, today + "vit"), pick(POOLS.CHA, today + "cha"),
+    { id: "secret", title: "Secret Quest", desc: pick(["Pitch one client today.", "Post one Short / design today.", "Revise ASP flooding for 15 minutes.", "Write tomorrow's plan tonight.", "Help one person without being asked."], today + "secret"), stat: "CHA", exp: 50, gold: 40 },
+  ], [today, g.reps, g.km, s.calibration]);
+  const emergency = useMemo(() => pick(EMERGENCY, today + "emg"), [today]);
+  const emergencyHour = useMemo(() => 9 + Math.floor(seedRand(today + "hour")() * 11), [today]);
+  const emergencyActive = istHour() >= emergencyHour && s.emergencyDone !== today;
+
+  function showToast(msg: string) { setToast(msg); setTimeout(() => setToast(""), 4200); }
+  function persist(next: State) {
+    setS(next);
+    try { localStorage.setItem("solo-levelling-state", JSON.stringify(next)); } catch {}
+    if (supabase && user) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(async () => {
+        await supabase!.from("player_state").upsert({ user_id: user.id, player_name: next.name, state: next });
+      }, 600);
+    }
+  }
+  function logHistory(next: State, exp: number, gold: number, doneDelta = 0) {
+    const h = [...next.history]; const i = h.findIndex((x) => x.date === today);
+    if (i >= 0) h[i] = { ...h[i], exp: h[i].exp + exp, gold: h[i].gold + gold, done: h[i].done + doneDelta, total: daily.length };
+    else h.push({ date: today, exp, gold, done: doneDelta, total: daily.length });
+    next.history = h.slice(-120);
+  }
+  function grant(base: State, expIn: number, goldIn: number, stat?: Stat) {
+    const next = { ...base, stats: { ...base.stats }, inventory: base.inventory.map((i) => ({ ...i })), titles: [...base.titles] };
+    let mult = 1;
+    if (next.expBoostUntil >= today) mult += 0.5;
+    if (stat === "INT" && next.focusUntil >= today) mult += 1;
+    if (stat === "AGI" && next.inventory.some((i) => i.id === "bansuri" && i.equipped)) mult += 0.15;
+    if (next.inventory.some((i) => i.id === "gloves" && i.equipped)) mult += 0.05;
+    if (next.inventory.some((i) => i.id === "boots" && i.equipped)) mult += 0.08;
+    if (next.level >= 50) mult += 0.1; else if (next.level >= 10) mult += 0.05;
+    const exp = Math.round(expIn * mult);
+    const gold = Math.round(goldIn * (next.level >= 25 ? 1.1 : 1));
+    next.exp += exp; next.gold += gold;
+    logHistory(next, exp, gold);
+    let ups = 0;
+    while (next.exp >= expNeed(next.level)) {
+      next.exp -= expNeed(next.level); next.level += 1; ups++;
+      next.statPoints += 3; next.hp = 100; next.mp = 100; next.fatigue = 0;
+      addItem(next, { id: "box", name: "Random Reward Box", icon: "🎁", rarity: "epic", desc: "Open for a beneficial surprise.", kind: "box", sell: 35 });
+      const r = rankOf(next.level);
+      if (!next.titles.includes(r.title)) next.titles.push(r.title);
+    }
+    if (ups > 0) setLevelUp(next.level);
+    return { next, exp, gold };
+  }
+  function addItem(state: State, item: Omit<Item, "qty">) {
+    const ex = state.inventory.find((i) => i.id === item.id && i.kind !== "equipment");
+    if (ex) ex.qty += 1; else state.inventory.push({ ...item, qty: 1 });
+  }
+  /* ---- load + rollover ---- */
+  useEffect(() => {
+    (async () => {
+      let st: State | null = null;
+      try { const raw = localStorage.getItem("solo-levelling-state"); if (raw) st = { ...fresh(), ...JSON.parse(raw) }; } catch {}
+      if (supabase) {
+        const { data } = await supabase!.auth.getSession();
+        if (data.session?.user) {
+          setUser(data.session.user);
+          const { data: row } = await supabase!.from("player_state").select("state").eq("user_id", data.session.user.id).maybeSingle();
+          if (row?.state) st = { ...fresh(), ...row.state };
+        }
+        supabase!.auth.onAuthStateChange((_e, session) => setUser(session?.user ?? null));
+      }
+      if (st) {
+        // midnight Asia/Kolkata rollover
+        if (st.lastDate && st.lastDate !== today) {
+          const missed = st.doneDaily.length < 4;
+          const shield = st.inventory.find((i) => i.id === "shield" && i.qty > 0);
+          const rest = st.inventory.find((i) => i.id === "rest" && i.qty > 0);
+          if (!missed) st.streak += 1;
+          else if (shield) { shield.qty -= 1; }
+          else if (rest) { rest.qty -= 1; }
+          else { st.streak = 0; st.penalty = true; }
+          st.doneDaily = []; st.fightsToday = 0; st.fatigue = Math.max(0, st.fatigue - 60);
+          st.hp = Math.min(100, st.hp + 40); st.mp = 100;
+        }
+        if (st.weekKey !== wk) { st.doneWeekly = []; st.weekKey = wk; }
+        if (st.monthKey !== mk) { st.doneMonthly = []; st.monthKey = mk; }
+        st.lastDate = today;
+        st.inventory = st.inventory.filter((i) => i.qty > 0);
+        setS(st);
+        try { localStorage.setItem("solo-levelling-state", JSON.stringify(st)); } catch {}
+      }
+      setLoaded(true);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /* ---- actions ---- */
+  function completeQuest(q: Quest, kind: string, fraction = 1) {
+    if (s.penalty && q.id !== "penalty") { showToast("⚠️ PENALTY QUEST ACTIVE — clear it first, Player."); return; }
+    const doneList = kind === "daily" ? s.doneDaily : kind === "weekly" ? s.doneWeekly : s.doneMonthly;
+    if (doneList.includes(q.id)) return;
+    const base = { ...s };
+    if (kind === "daily") base.doneDaily = [...s.doneDaily, q.id];
+    if (kind === "weekly") base.doneWeekly = [...s.doneWeekly, q.id];
+    if (kind === "monthly") base.doneMonthly = [...s.doneMonthly, q.id];
+    let exp = Math.round(q.exp * fraction), gold = Math.round(q.gold * fraction);
+    if (kind === "daily" && base.doneDaily.length === daily.length) { exp += 50; gold += 50; }
+    if (kind === "monthly") addItem(base as State, { id: "box", name: "Random Reward Box", icon: "🎁", rarity: "epic", desc: "Open for a beneficial surprise.", kind: "box", sell: 35 });
+    const { next, exp: e2, gold: g2 } = grant(base, exp, gold, q.stat);
+    logHistory(next, 0, 0, kind === "daily" ? 1 : 0);
+    next.fatigue = Math.min(100, next.fatigue + (q.stat === "STR" ? 12 : 5));
+    persist(next);
+    showToast(`QUEST COMPLETE · +${e2} EXP · +${g2} GOLD`);
+  }
+  function completeEmergency() {
+    const { next, exp, gold } = grant({ ...s, emergencyDone: today }, emergency.exp, emergency.gold, emergency.stat);
+    persist(next); showToast(`🚨 EMERGENCY QUEST CLEARED · +${exp} EXP · +${gold} GOLD`);
+  }
+  function clearPenalty() {
+    const { next } = grant({ ...s, penalty: false }, 0, 0);
+    persist(next); showToast("PENALTY CLEARED. Do not repeat it, Player.");
+  }
+  function completeFlute() {
+    const stage = FLUTE[s.fluteStage]; if (!stage) return;
+    const base = { ...s, fluteStage: s.fluteStage + 1 };
+    addItem(base as State, { id: "box", name: "Random Reward Box", icon: "🎁", rarity: s.fluteStage === 6 ? "legendary" : "epic", desc: "Flute side-quest reward.", kind: "box", sell: 35 });
+    if (s.fluteStage === 6) {
+      base.titles = [...s.titles, "Bansuri Bard"];
+      addItem(base as State, { id: "bansuri", name: "Krishna's Bansuri", icon: "🪈", rarity: "legendary", desc: "Equipment: +15% AGI EXP.", kind: "equipment", sell: 300 });
+    }
+    const { next, exp } = grant(base, stage.exp, 100, "AGI");
+    persist(next); showToast(`🎵 SIDE QUEST: ${stage.title} · +${exp} EXP`);
+  }
+  function openBox() {
+    const inv = s.inventory.map((i) => ({ ...i }));
+    const box = inv.find((i) => i.id === "box" && i.qty > 0); if (!box) return;
+    box.qty -= 1;
+    const rewards: Omit<Item, "qty">[] = [
+      { id: "focus", name: "Focus Potion", icon: "🧪", rarity: "rare", desc: "Double INT quest EXP for 24h.", kind: "consumable", sell: 20 },
+      { id: "expboost", name: "EXP Boost", icon: "⚡", rarity: "rare", desc: "+50% all EXP for 24h.", kind: "consumable", sell: 25 },
+      { id: "shield", name: "Penalty Shield", icon: "🛡️", rarity: "epic", desc: "Blocks one penalty / protects streak.", kind: "consumable", sell: 40 },
+      { id: "rest", name: "Rest Token", icon: "🌙", rarity: "rare", desc: "One guilt-free rest day, streak safe.", kind: "consumable", sell: 30 },
+      { id: "elixir", name: "Recovery Elixir", icon: "💚", rarity: "rare", desc: "Fatigue reset, HP/MP restored.", kind: "consumable", sell: 20 },
+      { id: "essence", name: "Shadow Essence", icon: "🌑", rarity: "epic", desc: "10 = extract a bonus shadow early.", kind: "material", sell: 60 },
+      { id: "gloves", name: "Hunter's Gloves", icon: "🧤", rarity: "rare", desc: "Equipment: +5% EXP.", kind: "equipment", sell: 60 },
+    ];
+    const roll = Math.random();
+    if (roll < 0.18) {
+      const coins = 50 + Math.floor(Math.random() * 100);
+      const { next } = grant({ ...s, inventory: inv.filter((i) => i.qty > 0) }, 0, coins);
+      persist(next); showToast(`🎁 BOX OPENED · +${coins} GOLD COINS`); return;
+    }
+    const reward = rewards[Math.floor(Math.random() * rewards.length)];
+    const base = { ...s, inventory: inv.filter((i) => i.qty > 0) };
+    addItem(base as State, reward);
+    persist(base); showToast(`🎁 BOX OPENED · ${reward.icon} ${reward.name}`);
+  }
+  function useItem(item: Item) {
+    const inv = s.inventory.map((i) => ({ ...i }));
+    const it = inv.find((i) => i.id === item.id); if (!it) return;
+    if (item.kind === "equipment") { it.equipped = !it.equipped; persist({ ...s, inventory: inv }); showToast(it.equipped ? `EQUIPPED ${item.name}` : `UNEQUIPPED ${item.name}`); return; }
+    if (item.id === "box") { openBox(); return; }
+    it.qty -= 1;
+    const next: State = { ...s, inventory: inv.filter((i) => i.qty > 0) };
+    if (item.id === "focus") next.focusUntil = today;
+    if (item.id === "expboost") next.expBoostUntil = today;
+    if (item.id === "elixir") { next.fatigue = 0; next.hp = 100; next.mp = 100; }
+    if (item.id === "shield" || item.id === "rest") { next.penalty = false; }
+    persist(next); showToast(`USED ${item.icon} ${item.name}`);
+  }
+  function buy(item: Omit<Item, "qty">) {
+    const price = PRICES[item.id] || 100;
+    if (s.gold < price) { showToast("NOT ENOUGH GOLD, PLAYER."); return; }
+    const base = { ...s, gold: s.gold - price, inventory: s.inventory.map((i) => ({ ...i })) };
+    addItem(base as State, item);
+    persist(base); showToast(`PURCHASED ${item.icon} ${item.name} · -${price} GOLD`);
+  }
+  function sell(item: Item) {
+    const inv = s.inventory.map((i) => ({ ...i }));
+    const it = inv.find((i) => i.id === item.id); if (!it) return;
+    it.qty -= 1;
+    persist({ ...s, gold: s.gold + item.sell, inventory: inv.filter((i) => i.qty > 0) });
+    showToast(`SOLD ${item.name} · +${item.sell} GOLD`);
+  }
+  function redeem(r: any) {
+    if (s.gold < r.price) { showToast("NOT ENOUGH GOLD, PLAYER."); return; }
+    persist({ ...s, gold: s.gold - r.price, redeemed: [...s.redeemed, `${r.name} · ${today}`] });
+    showToast(`🎉 REDEEMED: ${r.name}. Enjoy it guilt-free, Player.`);
+  }
+  function allocate(stat: Stat) {
+    if (s.statPoints <= 0) return;
+    persist({ ...s, statPoints: s.statPoints - 1, stats: { ...s.stats, [stat]: s.stats[stat] + 1 } });
+  }
+  function fight(m: any) {
+    if (s.level < m.minLvl) { showToast(`LOCKED — REACH LV.${m.minLvl} FIRST.`); return; }
+    if (s.mp < 20) { showToast("NOT ENOUGH MP. Rest, Player."); return; }
+    if (!m.boss && s.fightsToday >= 5) { showToast("DAILY FIGHT LIMIT REACHED."); return; }
+    if (m.boss && s.bossWeek === wk + m.id) { showToast("BOSS ON COOLDOWN THIS WEEK."); return; }
+    const power = s.stats.STR + s.stats.AGI + s.stats.INT + s.stats.VIT + (s.level >= 10 ? 5 : 0);
+    let php = 80 + s.stats.VIT * 4, mhp = m.hp;
+    const log: string[] = [`⚔️ ${m.icon} ${m.name} appeared! HP ${m.hp} · ATK ${m.atk} · DEF ${m.def}`];
+    let turn = 0;
+    while (php > 0 && mhp > 0 && turn < 30) {
+      turn++;
+      const dmg = Math.max(3, Math.round(power * (0.55 + Math.random() * 0.5)) - m.def);
+      const crit = Math.random() < 0.15;
+      mhp -= crit ? dmg * 2 : dmg;
+      log.push(`Turn ${turn}: You strike for ${crit ? dmg * 2 + " CRITICAL" : dmg}. ${m.name} HP ${Math.max(0, mhp)}`);
+      if (mhp <= 0) break;
+      const mdmg = Math.max(2, m.atk + Math.floor(Math.random() * 8) - Math.floor(s.stats.VIT / 3));
+      php -= mdmg;
+      log.push(`${m.name} hits you for ${mdmg}. Your HP ${Math.max(0, php)}`);
+    }
+    const won = mhp <= 0;
+    setBattle({ m, log: [], php, mhp: Math.max(0, mhp), over: false });
+    log.forEach((line, i) => setTimeout(() => setBattle((b) => b ? { ...b, log: [...b.log, line], over: i === log.length - 1 } : b), 450 * (i + 1)));
+    setTimeout(() => {
+      const base: State = { ...s, mp: s.mp - 20, fatigue: Math.min(100, s.fatigue + 15), fightsToday: s.fightsToday + (m.boss ? 0 : 1), bossWeek: m.boss ? wk + m.id : s.bossWeek, wins: s.wins + (won ? 1 : 0), losses: s.losses + (won ? 0 : 1), inventory: s.inventory.map((i) => ({ ...i })) };
+      if (won) {
+        addItem(base, { id: "drop-" + m.id, name: m.drop, icon: "💎", rarity: m.boss ? "epic" : "rare", desc: `Dropped by ${m.name}. Sell in Shop.`, kind: "material", sell: Math.round(m.gold * 0.8) });
+        if (Math.random() < 0.25) addItem(base, { id: "essence", name: "Shadow Essence", icon: "🌑", rarity: "epic", desc: "10 = extract a bonus shadow early.", kind: "material", sell: 60 });
+        const { next, exp, gold } = grant(base, m.exp, m.gold, "STR");
+        persist(next); showToast(`🏆 VICTORY · +${exp} EXP · +${gold} GOLD · DROP: ${m.drop}`);
+      } else {
+        base.hp = Math.max(20, s.hp - 30);
+        persist(base); showToast("DEFEATED. Fatigue rises — but no EXP lost. Rise again, Player.");
+      }
+    }, 450 * (log.length + 1));
+  }
+  async function auth(mode: string) {
+    if (!supabase) return;
+    const fn = mode === "up" ? supabase!.auth.signUp.bind(supabase!.auth) : supabase!.auth.signInWithPassword.bind(supabase!.auth);
+    const { data, error } = await fn({ email, password });
+    if (error) { showToast("⚠️ " + error.message); return; }
+    if (data.user) {
+      setUser(data.user);
+      const { data: row } = await supabase!.from("player_state").select("state").eq("user_id", data.user.id).maybeSingle();
+      if (row?.state) { setS({ ...fresh(), ...row.state }); showToast("PLAYER RECORD LOADED FROM THE SYSTEM."); }
+      else { await supabase!.from("player_state").upsert({ user_id: data.user.id, player_name: s.name, state: s }); showToast("PLAYER RECORD SAVED TO THE SYSTEM."); }
+    } else showToast("CHECK YOUR EMAIL TO CONFIRM, PLAYER.");
+  }
+  const doneCount = s.doneDaily.length;
+  const systemMsg = s.penalty
+    ? "⚠️ PENALTY QUEST ACTIVE. Your laziness has been recorded, Player. Clear it."
+    : doneCount === daily.length
+      ? "The System acknowledges your growth, Player. All quests cleared. Rest is earned."
+      : doneCount >= 4
+        ? "Good. Momentum detected. Finish the day strong, Player."
+        : istHour() >= 20
+          ? "Player, the day is ending and quests remain. Your future self is watching."
+          : "A new day. New quests. The Weakest Hunter becomes the Monarch one day at a time.";
+  if (!loaded) return <main><p className="sys">&gt;_ SYSTEM INITIALIZATION…</p></main>;
+  return (
+    <div className={theme}>
+      {Array.from({ length: 14 }).map((_, i) => <span key={i} className="particle" style={{ left: `${(i * 71) % 100}%`, animationDelay: `${i * 0.7}s` }} />)}
+      {toast && <div className="toast">{toast}</div>}
+      {levelUp > 0 && (
+        <div className="modal" onClick={() => setLevelUp(0)}>
+          <div className="panel">
+            <p className="sys">System Notification</p>
+            <div className="levelup">LEVEL UP!</div>
+            <h2>LV.{levelUp} · {rankOf(levelUp).rank}-RANK · {rankOf(levelUp).title}</h2>
+            <p>+3 stat points · +1 Random Reward Box · HP/MP restored</p>
+            {SHADOWS.filter((sh) => sh.lvl === levelUp).map((sh) => <p key={sh.name}>{sh.icon} SHADOW UNLOCKED: {sh.name} ({sh.bonus})</p>)}
+            <button className="btn gold">{levelUp >= 50 ? "ARISE" : "ACCEPT"}</button>
+          </div>
+        </div>
+      )}
+      <main>
+        <p className="sys">&gt;_ THE SYSTEM // PLAYER HUD {supabaseConfigured ? (user ? "· CLOUD RECORD SYNCED" : "· CLOUD AVAILABLE") : "· SIMULATION MODE — DATA STAYS IN THIS BROWSER"}</p>
+        {!s.awakened ? (
+          <Onboarding s={s} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
+        ) : (
+          <>
+            {tab === "home" && (
+              <>
+                <div className="spread"><h1>{s.avatar} {s.name}</h1><span className="badge gold">🪙 {s.gold} GOLD</span></div>
+                <p className="sys">{rank}-RANK · {title} · 🔥 {s.streak} DAY STREAK · {today} (Asia/Kolkata)</p>
+                <div className="panel" style={{ textAlign: "center" }}>
+                  <div className="diamond"><div><span className="sys">LEVEL</span><b>{s.level}</b></div></div>
+                  <p>EXP {s.exp} / {expNeed(s.level)}</p>
+                  <div className="bar"><i style={{ width: `${Math.min(100, (s.exp / expNeed(s.level)) * 100)}%` }} /></div>
+                  <div className="grid" style={{ marginTop: 14, textAlign: "left" }}>
+                    <div>HP {s.hp}/100<div className="bar hp"><i style={{ width: s.hp + "%" }} /></div></div>
+                    <div>MP {s.mp}/100<div className="bar mp"><i style={{ width: s.mp + "%" }} /></div></div>
+                    <div>{s.level >= 100 ? "Black Heart" : "Fatigue"} {s.fatigue}/100<div className="bar fatigue"><i style={{ width: s.fatigue + "%" }} /></div></div>
+                  </div>
+                </div>
+                <div className="panel"><p className="sys">&gt;_ System Message</p><p>{systemMsg}</p>
+                  <p className="muted small">Daily quests: {doneCount}/{daily.length} · Emergency quest spawns ~{emergencyHour}:00 IST · Calibration: {s.calibration}</p>
+                  <div className="row">
+                    <button className="btn" onClick={() => setTab("quests")}>{s.level >= 50 ? "ARISE — VIEW QUESTS" : "ACCEPT QUEST"}</button>
+                    <button className="btn ghost" onClick={async () => {
+                      if ("Notification" in window) { const p = await Notification.requestPermission(); showToast(p === "granted" ? "🔔 NOTIFICATIONS ENABLED" : "NOTIFICATIONS BLOCKED IN BROWSER SETTINGS"); }
+                      else showToast("NOTIFICATIONS NOT SUPPORTED HERE");
+                    }}>🔔 Enable Alerts</button>
+                  </div>
+                </div>
+                <div className="grid">
+                  <div className="panel">
+                    <h2>STATS {s.statPoints > 0 && <span className="badge gold">+{s.statPoints} POINTS</span>}</h2>
+                    {(Object.keys(s.stats) as Stat[]).map((k) => (
+                      <div className="statrow" key={k}>
+                        <b>{k}{k === "CHA" && s.level < 10 ? " 🔒" : ""}</b>
+                        <div className="bar"><i style={{ width: Math.min(100, s.stats[k]) + "%" }} /></div>
+                        <span>{s.stats[k]}</span>
+                        <button className="btn ghost" disabled={s.statPoints <= 0 || (k === "CHA" && s.level < 10)} onClick={() => allocate(k)}>+</button>
+                      </div>
+                    ))}
+                    <p className="muted small">STR fitness · AGI flute/skills · INT study · VIT health/peace · CHA partner/social (Lv.10)</p>
+                  </div>
+                  <div className="panel">
+                    <h2>TITLES & GOALS</h2>
+                    <p>{s.titles.map((t) => <span key={t} className="badge purple">{t}</span>)}</p>
+                    <ul>{s.goals.map((ggoal) => <li key={ggoal}>{ggoal}</li>)}</ul>
+                  </div>
+                  <div className="panel">
+                    <h2>SHADOW ARMY</h2>
+                    {SHADOWS.map((sh) => (
+                      <p key={sh.name} className={s.level >= sh.lvl ? "" : "muted"}>
+                        {s.level >= sh.lvl ? sh.icon : "🔒"} <b>{s.level >= sh.lvl ? sh.name : "Locked"}</b> · Lv.{sh.lvl === 999 ? "?" : sh.lvl} · {sh.bonus}
+                      </p>
+                    ))}
+                  </div>
+                  <div className="panel">
+                    <h2>PLAYER RECORD</h2>
+                    {supabaseConfigured ? (
+                      user ? <>
+                        <p className="small">☁️ Synced as {user.email}. Progress follows you on any device.</p>
+                        <button className="btn ghost" onClick={async () => { await supabase?.auth.signOut(); setUser(null); showToast("SIGNED OUT. Local record remains."); }}>Sign Out</button>
+                      </> : <>
+                        <p className="small muted">Sign in to sync across devices. Without it, data stays in this browser.</p>
+                        <label>Email</label><input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
+                        <label>Password</label><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 8 chars" />
+                        <div className="row"><button className="btn" onClick={() => auth("in")}>Sign In</button><button className="btn ghost" onClick={() => auth("up")}>Register</button></div>
+                      </>
+                    ) : <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
+                    <hr style={{ borderColor: "rgba(53,214,255,.25)" }} />
+                    <div className="row">
+                      <button className="btn ghost" onClick={() => persist({ ...s, awakened: false })}>Replay Awakening</button>
+                      <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); }}>Reset</button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+            {tab === "quests" && (
+              <>
+                <h1>QUESTS</h1>
+                <p className="sys">Reset at midnight Asia/Kolkata · Partial credit: use HALF honestly</p>
+                {s.penalty && (
+                  <div className="panel" style={{ borderColor: "var(--danger)" }}>
+                    <h2>⚠️ PENALTY QUEST</h2>
+                    <p>100 squats, or phone locked 1 hour, or double tomorrow's grind. No other EXP until cleared.</p>
+                    <button className="btn danger" onClick={clearPenalty}>Penalty Cleared</button>
+                  </div>
+                )}
+                {emergencyActive && (
+                  <div className="panel" style={{ borderColor: "var(--gold)" }}>
+                    <p className="sys">🚨 Emergency Quest — before midnight IST</p>
+                    <h2>{emergency.title}</h2><p>{emergency.desc} · +{emergency.exp} EXP · +{emergency.gold} gold</p>
+                    <button className="btn gold" onClick={completeEmergency}>Complete Emergency Quest</button>
+                  </div>
+                )}
+                {!emergencyActive && s.emergencyDone !== today && <p className="muted small">🚨 Emergency Quest incoming today around {emergencyHour}:00 IST. Stay ready.</p>}
+                <div className="tabs">
+                  {["daily", "weekly", "monthly", "flute"].map((t) => <button key={t} className={"tab" + (qtab === t ? " on" : "")} onClick={() => setQtab(t)}>{t === "flute" ? "🎵 Flute Side Quest" : t}</button>)}
+                </div>
+                {qtab === "flute" ? (
+                  <div className="grid">
+                    {FLUTE.map((f, i) => (
+                      <div key={f.title} className={"panel" + (i < s.fluteStage ? " done" : "")}>
+                        <p className="sys">Stage {i + 1} · +{f.exp} EXP + Box</p>
+                        <h3>{i < s.fluteStage ? "✅" : i === s.fluteStage ? "🎵" : "🔒"} {f.title}</h3>
+                        <p className="muted">{f.desc}</p>
+                        {i === s.fluteStage && <button className="btn" onClick={completeFlute}>Stage Complete</button>}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid">
+                    {(qtab === "daily" ? daily : qtab === "weekly" ? WEEKLY : MONTHLY).map((q) => {
+                      const done = (qtab === "daily" ? s.doneDaily : qtab === "weekly" ? s.doneWeekly : s.doneMonthly).includes(q.id);
+                      return (
+                        <div key={q.id} className={"panel quest" + (done ? " done" : "")}>
+                          <div>
+                            <span className="badge">{q.stat}</span><span className="badge gold">+{q.exp} EXP</span><span className="badge">🪙 {q.gold}</span>
+                            <h3>{done ? "✅ " : ""}{q.title}</h3><p className="muted">{q.desc}</p>
+                          </div>
+                          {!done && <div className="row">
+                            <button className="btn" onClick={() => completeQuest(q, qtab)}>Done</button>
+                            <button className="btn ghost" onClick={() => completeQuest(q, qtab, 0.5)}>Half</button>
+                          </div>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {qtab === "daily" && <p className="muted small">All daily quests complete = +50 EXP / +50 gold bonus. Safety: partial credit always; stop if pain or dizziness.</p>}
+              </>
+            )}
+            {tab === "inventory" && (
+              <>
+                <h1>INVENTORY</h1><p className="sys">🪙 {s.gold} GOLD · Tap to use / equip</p>
+                {s.inventory.length === 0 && <div className="panel"><p>Empty. Complete quests, level up and defeat monsters to earn drops, Player.</p></div>}
+                <div className="grid">
+                  {s.inventory.map((i) => (
+                    <div key={i.id} className={`panel rarity-${i.rarity}`}>
+                      <h3>{i.icon} {i.name} ×{i.qty} {i.equipped && <span className="badge gold">EQUIPPED</span>}</h3>
+                      <p className="sys">{i.rarity} · {i.kind}</p><p className="muted">{i.desc}</p>
+                      <button className="btn" onClick={() => useItem(i)}>{i.kind === "equipment" ? (i.equipped ? "Unequip" : "Equip") : i.id === "box" ? "Open Box" : "Use"}</button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            {tab === "shop" && (
+              <>
+                <h1>SHOP</h1><p className="sys">🪙 {s.gold} GOLD · Daily deals rotate by date · No buy-back. The System is ruthless.</p>
+                <h2>ITEMS</h2>
+                <div className="grid">
+                  {SHOP.map((i) => {
+                    const deal = pick(SHOP, today + "deal").id === i.id;
+                    const price = Math.round((PRICES[i.id] || 100) * (deal ? 0.7 : 1));
+                    return (
+                      <div key={i.id} className={`panel rarity-${i.rarity}`}>
+                        <h3>{i.icon} {i.name} {deal && <span className="badge gold">-30% TODAY</span>}</h3>
+                        <p className="muted">{i.desc}</p>
+                        <button className="btn" disabled={s.gold < price} onClick={() => buy(i)}>Buy · 🪙 {price}</button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <h2>SELL DROPS</h2>
+                {s.inventory.filter((i) => i.kind === "material").length === 0 && <p className="muted">No monster drops to sell. Hunt first, Player.</p>}
+                <div className="grid">
+                  {s.inventory.filter((i) => i.kind === "material").map((i) => (
+                    <div key={i.id} className="panel"><h3>{i.icon} {i.name} ×{i.qty}</h3>
+                      <button className="btn ghost" onClick={() => sell(i)}>Sell 1 · 🪙 {i.sell}</button></div>
+                  ))}
+                </div>
+                <h2>REAL-LIFE REWARD SHELF</h2>
+                <div className="grid">
+                  {REAL_LIFE.map((r) => (
+                    <div key={r.id} className="panel"><h3>{r.icon} {r.name}</h3>
+                      <button className="btn gold" disabled={s.gold < r.price} onClick={() => redeem(r)}>Redeem · 🪙 {r.price}</button></div>
+                  ))}
+                </div>
+                {s.redeemed.length > 0 && <p className="muted small">Redeemed: {s.redeemed.join(" · ")}</p>}
+              </>
+            )}
+            {tab === "monsters" && (
+              <>
+                <h1>MONSTERS & BOSSES</h1>
+                <p className="sys">Fights cost 20 MP · {s.fightsToday}/5 daily fights · Wins {s.wins} · Losses {s.losses} · Losing costs fatigue, never EXP</p>
+                {battle && (
+                  <div className="panel">
+                    <h2>{battle.m.icon} {battle.m.name}</h2>
+                    {battle.log.map((l, i) => <p key={i} className="small">{l}</p>)}
+                    {battle.over && <button className="btn" onClick={() => setBattle(null)}>Close</button>}
+                  </div>
+                )}
+                <div className="grid">
+                  {MONSTERS.map((m) => (
+                    <div key={m.id} className={"panel" + (s.level < m.minLvl ? " done" : "")}>
+                      <span className={"badge " + (m.boss ? "danger" : "")}>{m.rank}-RANK{m.boss ? " BOSS" : ""}</span>
+                      <h3 style={{ fontSize: 22 }}>{m.icon} {m.name}</h3>
+                      <p className="muted">HP {m.hp} · ATK {m.atk} · DEF {m.def}<br />Reward: +{m.exp} EXP · 🪙 {m.gold} · Drop: {m.drop}</p>
+                      <button className="btn" disabled={s.level < m.minLvl} onClick={() => fight(m)}>
+                        {s.level < m.minLvl ? `🔒 LV.${m.minLvl}` : s.level >= 50 ? "ARISE — FIGHT" : "FIGHT"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            {tab === "progress" && <Progress s={s} />}
+          </>
+        )}
+      </main>
+      {s.awakened && (
+        <nav className="bottom">
+          {[["home", "🏠 Home"], ["quests", "⚔️ Quests"], ["inventory", "🎒 Items"], ["shop", "🛒 Shop"], ["monsters", "👹 Fight"], ["progress", "📈 Growth"]].map(([k, label]) => (
+            <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}</button>
+          ))}
+        </nav>
+      )}
+    </div>
+  );
+}
+/* ============================== Onboarding ============================== */
+function Onboarding({ s, onDone }: { s: State; onDone: (s: State) => void }) {
+  const [stage, setStage] = useState(0);
+  const [name, setName] = useState(s.name); const [avatar, setAvatar] = useState(s.avatar);
+  const [tz, setTz] = useState(s.timezone); const [goals, setGoals] = useState<string[]>(s.goals);
+  const [fitness, setFitness] = useState("HARDCORE"); const [study, setStudy] = useState("2 hours");
+  const stages = ["IDENTITY", "ASSESSMENT", "GOALS", "CONFIRM"];
+  return (
+    <>
+      <p className="sys">SYSTEM INITIALIZATION · IDENTITY VERIFICATION REQUIRED</p>
+      <h1>A NEW PLAYER HAS BEEN DETECTED</h1>
+      <p className="muted">Complete your registration to begin the awakening process.</p>
+      <div className="tabs">{stages.map((st, i) => <span key={st} className={"tab" + (stage === i ? " on" : "")}>{i + 1}. {st}</span>)}</div>
+      <p className="sys">AWAKENING PROGRESS {stage + 1} / 4</p>
+      <div className="bar"><i style={{ width: `${((stage + 1) / 4) * 100}%` }} /></div>
+      <div className="grid" style={{ marginTop: 16 }}>
+        <div className="panel">
+          {stage === 0 && <>
+            <h2>IDENTITY REGISTRATION</h2><p className="muted small">Stored in your private player record.</p>
+            <label>Player Name</label><input value={name} onChange={(e) => setName(e.target.value)} placeholder="Sung Jin-Woo" />
+            <label>Timezone</label>
+            <select value={tz} onChange={(e) => setTz(e.target.value)}>
+              {["Asia/Kolkata", "Asia/Tokyo", "Asia/Singapore", "Asia/Dubai", "UTC", "Europe/London", "America/New_York"].map((z) => <option key={z}>{z}</option>)}
+            </select>
+            <label>Avatar</label>
+            <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={avatar === a ? "on" : ""} onClick={() => setAvatar(a)}>{a}</button>)}</div>
+          </>}
+          {stage === 1 && <>
+            <h2>ASSESSMENT</h2><p className="muted small">The System calibrates your grind. Honesty required.</p>
+            <label>Training intensity</label>
+            <select value={fitness} onChange={(e) => setFitness(e.target.value)}>
+              <option value="NORMAL">NORMAL — building up</option>
+              <option value="HARDCORE">HARDCORE — Jinwoo grind</option>
+              <option value="HARDCORE+">HARDCORE+ — no mercy</option>
+            </select>
+            <label>Daily study capacity</label>
+            <select value={study} onChange={(e) => setStudy(e.target.value)}>
+              <option>1 hour</option><option>2 hours</option><option>3 hours</option><option>4+ hours</option>
+            </select>
+            <p className="muted small">Calibration: {fitness} · Study {study} · Flute 20 min/day. Quests scale safely by level; partial credit always.</p>
+          </>}
+          {stage === 2 && <>
+            <h2>GOALS</h2><p className="muted small">Your quests are randomised from these goals.</p>
+            {GOALS.map((ggoal) => (
+              <p key={ggoal}><button className={"tab" + (goals.includes(ggoal) ? " on" : "")} onClick={() => setGoals(goals.includes(ggoal) ? goals.filter((x) => x !== ggoal) : [...goals, ggoal])}>
+                {goals.includes(ggoal) ? "✓ " : ""}{ggoal}</button></p>
+            ))}
+          </>}
+          {stage === 3 && <>
+            <h2>CONFIRM AWAKENING</h2>
+            <p>{avatar} <b>{name}</b> · {tz}</p>
+            <p>Calibration: {fitness} · Study {study}</p>
+            <p>Start: LV.1 · E-RANK · Weakest Hunter · STR/AGI/INT/VIT 10</p>
+            <ul>{goals.map((ggoal) => <li key={ggoal}>{ggoal}</li>)}</ul>
+          </>}
+          <div className="row">
+            {stage > 0 && <button className="btn ghost" onClick={() => setStage(stage - 1)}>← Back</button>}
+            {stage < 3
+              ? <button className="btn" disabled={stage === 0 && !name.trim()} onClick={() => setStage(stage + 1)}>Continue →</button>
+              : <button className="btn gold" onClick={() => onDone({ ...s, name: name.trim() || s.name, avatar, timezone: tz, goals, calibration: fitness })}>⚔️ AWAKEN</button>}
+          </div>
+        </div>
+        <div className="panel">
+          <p className="sys">&gt;_ HUD PREVIEW</p>
+          <div className="diamond"><div><span className="sys">LEVEL</span><b>1</b></div></div>
+          <p style={{ textAlign: "center" }}>E-RANK · Weakest Hunter<br />EXP 0 / 100 · 🔥 0 day streak</p>
+          <p className="small">⚔️ Daily quests: Jinwoo grind, study, flute, diet, partner, secret quest<br />
+            🚨 Emergency quest at a random hour, deadline midnight<br />
+            👹 Fight Junk Food Slime, Distraction Imp, Exam Anxiety Dragon<br />
+            🎁 Level up: +3 stat points, Random Box, shadow army unlocks<br />
+            👑 Lv.10 Player → Lv.25 Necromancer → Lv.50 Shadow Lord → Lv.100 Shadow Monarch</p>
+          <p className="muted small">{supabaseConfigured ? "Cloud record available — sign in on Home to sync devices." : "SIMULATION MODE — DATA STAYS IN THIS BROWSER until Supabase is configured."}</p>
+        </div>
+      </div>
+    </>
+  );
+}
+/* ============================== Progress ============================== */
+function Progress({ s }: { s: State }) {
+  const hist = s.history.slice(-14);
+  const maxExp = Math.max(100, ...hist.map((h) => h.exp));
+  const stats = (Object.keys(s.stats) as Stat[]).filter((k) => k !== "CHA" || s.level >= 10);
+  const cx = 110, cy = 110, R = 82;
+  const pts = stats.map((k, i) => {
+    const a = (i / stats.length) * Math.PI * 2 - Math.PI / 2;
+    const r = Math.min(1, s.stats[k] / 60) * R;
+    return `${cx + Math.cos(a) * r},${cy + Math.sin(a) * r}`;
+  }).join(" ");
+  let cum = 0; const cumPts = s.history.map((h, i) => { cum += h.exp; return `${(i / Math.max(1, s.history.length - 1)) * 300},${110 - Math.min(100, cum / 40)}`; }).join(" ");
+  return (
+    <>
+      <h1>GROWTH</h1>
+      <p className="sys">LV.{s.level} · 🔥 {s.streak} day streak · Wins {s.wins} · Losses {s.losses} · 🪙 {s.gold}</p>
+      <div className="grid">
+        <div className="panel"><h2>EXP / DAY</h2>
+          {hist.length === 0 && <p className="muted">Complete quests to draw your first graph, Player.</p>}
+          <svg viewBox="0 0 320 140" width="100%">
+            {hist.map((h, i) => <rect key={h.date} x={8 + i * 22} y={130 - (h.exp / maxExp) * 115} width="15" height={(h.exp / maxExp) * 115} fill="#35d6ff" />)}
+          </svg>
+          <p className="muted small">{hist.map((h) => `${h.date.slice(5)}: ${h.exp}`).join(" · ")}</p>
+        </div>
+        <div className="panel"><h2>STAT RADAR</h2>
+          <svg viewBox="0 0 220 220" width="100%" style={{ maxWidth: 280 }}>
+            <polygon points={stats.map((_, i) => { const a = (i / stats.length) * Math.PI * 2 - Math.PI / 2; return `${cx + Math.cos(a) * R},${cy + Math.sin(a) * R}`; }).join(" ")} fill="none" stroke="rgba(53,214,255,.35)" />
+            <polygon points={pts} fill="rgba(53,214,255,.28)" stroke="#35d6ff" strokeWidth="2" />
+            {stats.map((k, i) => { const a = (i / stats.length) * Math.PI * 2 - Math.PI / 2; return <text key={k} x={cx + Math.cos(a) * (R + 16)} y={cy + Math.sin(a) * (R + 16)} fill="#e8f6ff" fontSize="11" textAnchor="middle">{k} {s.stats[k]}</text>; })}
+          </svg>
+        </div>
+        <div className="panel"><h2>CUMULATIVE EXP</h2>
+          <svg viewBox="0 0 320 130" width="100%"><polyline points={cumPts} fill="none" stroke="#ffd34d" strokeWidth="2.5" /></svg>
+          <p className="muted small">Level curve: {expNeed(s.level)} EXP to Lv.{s.level + 1}. Early levels ~100 EXP, rising with level.</p>
+        </div>
+        <div className="panel"><h2>COMPLETION HEATMAP</h2>
+          <div className="heat">{Array.from({ length: 56 }).map((_, i) => {
+            const h = s.history[s.history.length - 56 + i];
+            return <i key={i} className={h && h.done >= 4 ? "on" : ""} title={h ? `${h.date}: ${h.done}/${h.total}` : ""} />;
+          })}</div>
+          <p className="muted small">Lit cells = 4+ daily quests cleared. Gold earned/spent and streak history live in your player record.</p>
+        </div>
+      </div>
+    </>
+  );
+}
