@@ -159,3 +159,12 @@ h1{animation:titleGlow 3s ease-in-out infinite}
  *,*::before,*::after{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
  .scan-sweep,.burst,.rays{display:none!important}
 }
+/* Profile picture */
+.pfp-frame{display:inline-grid;place-items:center;flex:0 0 auto;overflow:hidden;background:rgba(6,18,38,.9);border:2px solid var(--cyan);box-shadow:0 0 18px rgba(53,214,255,.55),inset 0 0 18px rgba(53,214,255,.25);clip-path:polygon(14% 0,100% 0,100% 86%,86% 100%,0 100%,0 14%);animation:pfpGlow 2.6s ease-in-out infinite;vertical-align:middle}
+.pfp-frame img{width:100%;height:100%;object-fit:cover;display:block}
+.pfp-emoji{line-height:1}
+@keyframes pfpGlow{0%,100%{box-shadow:0 0 12px rgba(53,214,255,.45)}50%{box-shadow:0 0 26px rgba(53,214,255,.85)}}
+.pfp-upload{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:8px 0 14px}
+.pfp-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.pfp-input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.home-title{display:flex;align-items:center;gap:14px}

@@ -9,7 +9,7 @@ type Item = { id: string; name: string; icon: string; rarity: string; desc: stri
 type Quest = { id: string; title: string; desc: string; stat: Stat; exp: number; gold: number };
 type Log = { date: string; exp: number; gold: number; done: number; total: number };
 type State = {
-  awakened: boolean; name: string; avatar: string; timezone: string; goals: string[];
+  awakened: boolean; name: string; avatar: string; avatarImage?: string; timezone: string; goals: string[];
   calibration: string; level: number; exp: number; gold: number; statPoints: number;
   stats: Record<Stat, number>; hp: number; mp: number; fatigue: number;
   streak: number; lastDate: string; weekKey: string; monthKey: string;
@@ -24,7 +24,7 @@ const GOALS = [
   "Mental peace", "Proper diet",
 ];
 const fresh = (): State => ({
-  awakened: false, name: "Bikash Kalita", avatar: "⚔️", timezone: "Asia/Kolkata", goals: [...GOALS],
+  awakened: false, name: "Bikash Kalita", avatar: "⚔️", avatarImage: "", timezone: "Asia/Kolkata", goals: [...GOALS],
   calibration: "HARDCORE", level: 1, exp: 0, gold: 50, statPoints: 0,
   stats: { STR: 10, AGI: 10, INT: 10, VIT: 10, CHA: 10 }, hp: 100, mp: 100, fatigue: 0,
   streak: 0, lastDate: "", weekKey: "", monthKey: "",
@@ -645,12 +645,12 @@ export default function Page() {
           <span className="muted small keys-hint">Keys 1–6 switch tabs</span>
         </div>
         {!s.awakened ? (
-          <Onboarding s={s} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
+          <Onboarding s={s} onError={showToast} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
         ) : (
           <div key={tab} className="page-enter">
             {tab === "home" && (
               <>
-                <div className="spread"><h1>{s.avatar} {s.name}</h1><span className="badge gold">🪙 <CountUp value={s.gold} /> GOLD</span></div>
+                <div className="spread"><h1 className="home-title"><AvatarView image={s.avatarImage} emoji={s.avatar} size={64} /> {s.name}</h1><span className="badge gold">🪙 <CountUp value={s.gold} /> GOLD</span></div>
                 <p className="sys">{rank}-RANK · {title} · 🔥 {s.streak} DAY STREAK · {today} (Asia/Kolkata)</p>
                 <div className="panel" style={{ textAlign: "center" }}>
                   <div className="diamond"><div><span className="sys">LEVEL</span><b>{s.level}</b></div></div>
@@ -758,6 +758,10 @@ export default function Page() {
                       </>
                     ) : <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
                     <hr style={{ borderColor: "rgba(53,214,255,.25)" }} />
+                    <p className="sys">📸 Profile Picture</p>
+                    <PfpUpload image={s.avatarImage} emoji={s.avatar} onError={showToast}
+                      onChange={(img) => { persist({ ...s, avatarImage: img }); showToast(img ? "📸 PROFILE PICTURE UPDATED. Synced to all devices." : "PROFILE PICTURE REMOVED. Emblem avatar restored."); }} />
+                    <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={s.avatar === a && !s.avatarImage ? "on" : ""} onClick={() => persist({ ...s, avatar: a, avatarImage: "" })}>{a}</button>)}</div>
                     <div className="row">
                       <button className="btn ghost" onClick={() => persist({ ...s, awakened: false })}>Replay Awakening</button>
                       <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); }}>Reset</button>
@@ -913,10 +917,64 @@ export default function Page() {
     </div>
   );
 }
+
+/* ============================== Profile picture ============================== */
+async function processPfpFile(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) throw new Error("That file is not an image, Player.");
+  if (file.size > 15 * 1024 * 1024) throw new Error("Image too large (max 15 MB). Choose a smaller photo.");
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((res, rej) => {
+      const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error("Could not read that image.")); i.src = url;
+    });
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = (img.naturalWidth - side) / 2, sy = (img.naturalHeight - side) / 2;
+    const out = Math.min(256, side);
+    const canvas = document.createElement("canvas"); canvas.width = out; canvas.height = out;
+    const ctx = canvas.getContext("2d"); if (!ctx) throw new Error("Canvas unavailable.");
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, out, out);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } finally { URL.revokeObjectURL(url); }
+}
+function AvatarView({ image, emoji, size = 72 }: { image?: string; emoji: string; size?: number }) {
+  return image
+    ? <span className="pfp-frame" style={{ width: size, height: size }}><img src={image} alt="Player profile" /></span>
+    : <span className="pfp-frame pfp-emoji" style={{ width: size, height: size, fontSize: size * 0.5 }}>{emoji}</span>;
+}
+function PfpUpload({ image, emoji, onChange, onError }: { image?: string; emoji: string; onChange: (img: string) => void; onError: (msg: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  async function handle(file?: File | null) {
+    if (!file) return;
+    setBusy(true);
+    try { const data = await processPfpFile(file); setPreview(data); }
+    catch (e: any) { onError("⚠️ " + (e?.message || "Invalid image.")); }
+    finally { setBusy(false); if (inputRef.current) inputRef.current.value = ""; }
+  }
+  return (
+    <div className="pfp-upload">
+      <AvatarView image={preview || image} emoji={emoji} size={88} />
+      <div className="pfp-actions">
+        <input ref={inputRef} type="file" accept="image/*" className="pfp-input" aria-label="Upload profile picture"
+          onChange={(e) => handle(e.target.files?.[0])} />
+        <button type="button" className="btn ghost" disabled={busy} onClick={() => inputRef.current?.click()}>
+          {busy ? "⏳ Processing…" : image || preview ? "📸 Change Photo" : "📸 Upload Photo"}
+        </button>
+        {preview && <div className="row">
+          <button type="button" className="btn gold" onClick={() => { onChange(preview); setPreview(""); }}>✓ Use This Photo</button>
+          <button type="button" className="btn ghost" onClick={() => setPreview("")}>Cancel</button>
+        </div>}
+        {!preview && image && <button type="button" className="btn ghost" onClick={() => onChange("")}>🗑 Remove Photo</button>}
+        <p className="muted small">From your photo library or camera. Centre-cropped square, compressed — syncs to all devices.</p>
+      </div>
+    </div>
+  );
+}
 /* ============================== Onboarding ============================== */
-function Onboarding({ s, onDone }: { s: State; onDone: (s: State) => void }) {
+function Onboarding({ s, onDone, onError }: { s: State; onDone: (s: State) => void; onError: (m: string) => void }) {
   const [stage, setStage] = useState(0);
-  const [name, setName] = useState(s.name); const [avatar, setAvatar] = useState(s.avatar);
+  const [name, setName] = useState(s.name); const [avatar, setAvatar] = useState(s.avatar); const [avatarImage, setAvatarImage] = useState(s.avatarImage || "");
   const [tz, setTz] = useState(s.timezone); const [goals, setGoals] = useState<string[]>(s.goals);
   const [fitness, setFitness] = useState("HARDCORE"); const [study, setStudy] = useState("2 hours");
   const stages = ["IDENTITY", "ASSESSMENT", "GOALS", "CONFIRM"];
@@ -937,8 +995,10 @@ function Onboarding({ s, onDone }: { s: State; onDone: (s: State) => void }) {
             <select value={tz} onChange={(e) => setTz(e.target.value)}>
               {["Asia/Kolkata", "Asia/Tokyo", "Asia/Singapore", "Asia/Dubai", "UTC", "Europe/London", "America/New_York"].map((z) => <option key={z}>{z}</option>)}
             </select>
-            <label>Avatar</label>
-            <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={avatar === a ? "on" : ""} onClick={() => setAvatar(a)}>{a}</button>)}</div>
+            <label>Profile Picture</label>
+            <PfpUpload image={avatarImage} emoji={avatar} onChange={setAvatarImage} onError={onError} />
+            <label>Or choose an emblem avatar</label>
+            <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={avatar === a && !avatarImage ? "on" : ""} onClick={() => { setAvatar(a); setAvatarImage(""); }}>{a}</button>)}</div>
           </>}
           {stage === 1 && <>
             <h2>ASSESSMENT</h2><p className="muted small">The System calibrates your grind. Honesty required.</p>
@@ -963,7 +1023,7 @@ function Onboarding({ s, onDone }: { s: State; onDone: (s: State) => void }) {
           </>}
           {stage === 3 && <>
             <h2>CONFIRM AWAKENING</h2>
-            <p>{avatar} <b>{name}</b> · {tz}</p>
+            <div className="row" style={{ alignItems: "center" }}><AvatarView image={avatarImage} emoji={avatar} size={56} /><p><b>{name}</b> · {tz}</p></div>
             <p>Calibration: {fitness} · Study {study}</p>
             <p>Start: LV.1 · E-RANK · Weakest Hunter · STR/AGI/INT/VIT 10</p>
             <ul>{goals.map((ggoal) => <li key={ggoal}>{ggoal}</li>)}</ul>
@@ -972,11 +1032,11 @@ function Onboarding({ s, onDone }: { s: State; onDone: (s: State) => void }) {
             {stage > 0 && <button className="btn ghost" onClick={() => setStage(stage - 1)}>← Back</button>}
             {stage < 3
               ? <button className="btn" disabled={stage === 0 && !name.trim()} onClick={() => setStage(stage + 1)}>Continue →</button>
-              : <button className="btn gold" onClick={() => onDone({ ...s, name: name.trim() || s.name, avatar, timezone: tz, goals, calibration: fitness })}>⚔️ AWAKEN</button>}
+              : <button className="btn gold" onClick={() => onDone({ ...s, name: name.trim() || s.name, avatar, avatarImage, timezone: tz, goals, calibration: fitness })}>⚔️ AWAKEN</button>}
           </div>
         </div>
         <div className="panel">
-          <p className="sys">&gt;_ HUD PREVIEW</p>
+          <p className="sys">&gt;_ HUD PREVIEW</p><div style={{ textAlign: "center" }}><AvatarView image={avatarImage} emoji={avatar} size={72} /><p className="sys">{name || "Player"}</p></div>
           <div className="diamond"><div><span className="sys">LEVEL</span><b>1</b></div></div>
           <p style={{ textAlign: "center" }}>E-RANK · Weakest Hunter<br />EXP 0 / 100 · 🔥 0 day streak</p>
           <p className="small">⚔️ Daily quests: Jinwoo grind, study, flute, diet, partner, secret quest<br />
