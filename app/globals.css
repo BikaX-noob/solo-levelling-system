@@ -185,3 +185,6 @@ h1{animation:titleGlow 3s ease-in-out infinite}
 .syncbar.syncing .sync-dot{animation:navGlow .7s ease-in-out infinite}
 .syncbar.error{border-color:rgba(255,77,109,.65);color:#ff9db1}
 .syncbar.error .sync-dot{background:var(--danger);box-shadow:0 0 10px var(--danger)}
+.accountbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin:8px 0 2px;padding:8px 12px;border:1px solid rgba(255,211,77,.45);background:rgba(6,18,38,.7);clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}
+.login-panel{border-color:rgba(255,211,77,.65);box-shadow:0 0 24px rgba(255,211,77,.12),inset 0 0 24px rgba(53,214,255,.06)}
+.songbar{margin:8px 0 2px;padding:10px 12px;border:1px solid rgba(53,214,255,.3);background:rgba(6,18,38,.7);clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}

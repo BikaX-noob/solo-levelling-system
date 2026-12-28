@@ -2,6 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getSupabase, supabaseConfigured, REMEMBER_PREF_KEY, REMEMBERED_EMAIL_KEY } from "@/lib/supabase";
 import { setMusic, setMusicVolume, setSfxEnabled, sfx } from "@/lib/audio";
+import { listTracks, putTrack, deleteTrack, clearTracks } from "@/lib/customMusic";
+type CustomTrack = { id: string; name: string; size: number; url: string };
 
 /* ============================== Types ============================== */
 type Stat = "STR" | "AGI" | "INT" | "VIT" | "CHA";
@@ -33,6 +35,16 @@ const fresh = (): State => ({
   fightsToday: 0, bossWeek: "", wins: 0, losses: 0,
   penalty: false, expBoostUntil: "", focusUntil: "", redeemed: [], lastLoginBonus: "",
 });
+/* A brand-new / reset record: no awakening, or awakened but zero progress.
+   Such a state must never overwrite an existing cloud record on sign-in. */
+const isFreshState = (st: State): boolean =>
+  !st.awakened ||
+  (st.level <= 1 && st.exp === 0 && st.statPoints === 0 && st.gold <= 50 &&
+    st.streak === 0 && st.fluteStage === 0 && st.wins === 0 && st.losses === 0 &&
+    st.history.length === 0 && st.doneDaily.length === 0 &&
+    st.doneWeekly.length === 0 && st.doneMonthly.length === 0 &&
+    st.inventory.length === 0 && !st.lastLoginBonus &&
+    Object.values(st.stats).every((v) => v <= 10));
 const expNeed = (lvl: number) => 100 + (lvl - 1) * 40;
 function rankOf(lvl: number) {
   if (lvl >= 100) return { rank: "MONARCH", title: "Shadow Monarch", theme: "theme-monarch" };
@@ -228,6 +240,11 @@ export default function Page() {
   const [remember, setRemember] = useState(true);
   const [showPw, setShowPw] = useState(false);
   const [musicOn, setMusicOn] = useState(false);
+  const [tracks, setTracks] = useState<CustomTrack[]>([]);
+  const [nowPlaying, setNowPlaying] = useState<string>("");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const tracksRef = useRef<CustomTrack[]>([]);
+  const nowPlayingRef = useRef<string>("");
   const [volume, setVolume] = useState(0.5);
   const [sfxOn, setSfxOn] = useState(true);
   const [burstKey, setBurstKey] = useState(0);
@@ -245,6 +262,7 @@ export default function Page() {
   const metaRef = useRef<{ lastModified: number; dirty: boolean; userId?: string }>({ lastModified: 0, dirty: false });
   const syncingRef = useRef(false);
   const syncQueuedRef = useRef(false);
+  const forceUploadRef = useRef(false); // intentional in-app Reset only
   const today = istDate(); const wk = weekKeyOf(today); const mk = today.slice(0, 7);
   const { rank, title, theme } = rankOf(s.level);
   const g = grind(s.level, s.calibration);
@@ -350,8 +368,18 @@ export default function Page() {
       const cloudAt = row?.updated_at ? Date.parse(row.updated_at) : 0;
       const meta = metaRef.current;
       const differentUser = Boolean(meta.userId && meta.userId !== u.id);
-      if (row?.state && (differentUser || cloudAt > meta.lastModified)) {
-        const { state: adopted, changed } = applyRollover({ ...fresh(), ...row.state });
+      const cloudState = row?.state ? { ...fresh(), ...row.state } : null;
+      // DATA-SAFETY GUARD: a fresh/unawakened local record (new laptop,
+      // new browser, reset state) must load the cloud record, never
+      // overwrite it — regardless of timestamps. Only an explicit in-app
+      // Reset (forceUploadRef) may replace cloud progress with a fresh state.
+      const freshLocal = isFreshState(stateRef.current);
+      const adoptCloud = Boolean(cloudState) && !forceUploadRef.current &&
+        (differentUser || cloudAt > meta.lastModified ||
+          (freshLocal && !isFreshState(cloudState as State)) ||
+          (freshLocal && (cloudState as State).awakened));
+      if (cloudState && adoptCloud) {
+        const { state: adopted, changed } = applyRollover(cloudState as State);
         setS(adopted);
         stateRef.current = adopted;
         metaRef.current = {
@@ -362,7 +390,14 @@ export default function Page() {
         saveLocal(adopted);
         if (changed) await uploadState(client, u, adopted, metaRef.current.lastModified);
         else setSyncStatus("synced");
-      } else if (meta.dirty || !row || meta.lastModified > cloudAt) {
+      } else if (!row && freshLocal && !forceUploadRef.current) {
+        // Brand-new account, nothing played yet: do not create an empty
+        // cloud record. Awakening/play will persist and upload for real.
+        metaRef.current = { ...meta, dirty: false, userId: u.id };
+        saveMeta();
+        setSyncStatus("synced");
+      } else if (meta.dirty || !row || meta.lastModified > cloudAt || forceUploadRef.current) {
+        forceUploadRef.current = false;
         await uploadState(client, u, stateRef.current, meta.lastModified);
       } else {
         metaRef.current = { ...meta, dirty: false, userId: u.id };
@@ -439,6 +474,11 @@ export default function Page() {
         setDailyTime(localStorage.getItem("solo-notif-daily-time") || "08:00");
       } catch {}
       setRemember(rememberPref); rememberRef.current = rememberPref;
+      try {
+        const stored = await listTracks();
+        const restored = stored.slice(0, 3).map((tr) => ({ id: tr.id, name: tr.name, size: tr.size, url: URL.createObjectURL(tr.blob) }));
+        setTracks(restored); tracksRef.current = restored;
+      } catch {}
       setOnline(navigator.onLine);
       // Cached session fallback: a previously signed-in device must open
       // offline with its local record, never get locked out.
@@ -522,7 +562,12 @@ export default function Page() {
       if (idx >= 0) { setTab(tabs[idx]); sfx("click"); }
     };
     const resumeMusic = () => {
-      try { if (localStorage.getItem("solo-music") === "1") setMusic(true, parseFloat(localStorage.getItem("solo-volume") || "0.5")); } catch {}
+      try {
+        if (localStorage.getItem("solo-music") === "1") {
+          if (tracksRef.current.length > 0) playRandomTrack();
+          else setMusic(true, parseFloat(localStorage.getItem("solo-volume") || "0.5"));
+        }
+      } catch {}
       window.removeEventListener("pointerdown", resumeMusic);
       window.removeEventListener("keydown", resumeMusic);
     };
@@ -590,15 +635,95 @@ export default function Page() {
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notifEmergency, notifDaily, dailyTime]);
+  function ensureAudio(): HTMLAudioElement {
+    if (!audioRef.current) {
+      const a = new Audio();
+      a.preload = "auto";
+      a.addEventListener("ended", () => { playRandomTrack(nowPlayingRef.current); });
+      a.addEventListener("error", () => { showToast("⚠️ THAT TRACK COULD NOT PLAY, PLAYER. TRY ANOTHER FILE."); });
+      audioRef.current = a;
+    }
+    return audioRef.current;
+  }
+  function playRandomTrack(excludeId = "") {
+    const pool = tracksRef.current;
+    if (pool.length === 0) return;
+    const choices = pool.length > 1 ? pool.filter((tr) => tr.id !== excludeId) : pool;
+    const pickTrack = choices[Math.floor(Math.random() * choices.length)];
+    const a = ensureAudio();
+    a.src = pickTrack.url;
+    a.volume = volume;
+    nowPlayingRef.current = pickTrack.id;
+    setNowPlaying(pickTrack.id);
+    a.play().catch(() => { showToast("🎵 TAP MUSIC ON TO START YOUR SONG, PLAYER."); });
+  }
   function toggleMusic() {
     const next = !musicOn; setMusicOn(next);
     try { localStorage.setItem("solo-music", next ? "1" : "0"); } catch {}
-    setMusic(next, volume);
-    if (next) showToast("🎵 SYSTEM THEME: ON — CONQUER, PLAYER.");
+    if (tracksRef.current.length > 0) {
+      setMusic(false, volume); // custom songs replace the System theme
+      const a = ensureAudio();
+      if (next) {
+        if (a.src && nowPlayingRef.current) a.play().catch(() => playRandomTrack());
+        else playRandomTrack();
+        showToast("🎵 YOUR SONG: ON — SHUFFLE MODE, PLAYER.");
+      } else a.pause();
+    } else {
+      setMusic(next, volume);
+      if (next) showToast("🎵 SYSTEM THEME: ON — CONQUER, PLAYER.");
+    }
   }
   function changeVolume(v: number) {
     setVolume(v); setMusicVolume(v);
+    if (audioRef.current) audioRef.current.volume = v;
     try { localStorage.setItem("solo-volume", String(v)); } catch {}
+  }
+  async function uploadSongs(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const MAX_TRACKS = 3, MAX_BYTES = 30 * 1024 * 1024;
+    let current = [...tracksRef.current];
+    let added = 0;
+    for (const file of Array.from(files)) {
+      if (current.length >= MAX_TRACKS) { showToast("🎵 TRACK LIST FULL — MAX 3 SONGS, PLAYER. REMOVE ONE FIRST."); break; }
+      const looksAudio = file.type.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|oga|aac|flac|webm)$/i.test(file.name);
+      if (!looksAudio) { showToast(`⚠️ "${file.name}" IS NOT AN AUDIO FILE, PLAYER.`); continue; }
+      if (file.size > MAX_BYTES) { showToast(`⚠️ "${file.name}" IS OVER 30MB, PLAYER. PICK A SMALLER FILE.`); continue; }
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        await putTrack({ id, name: file.name, type: file.type, size: file.size, blob: file, addedAt: Date.now() + added });
+      } catch { showToast("⚠️ COULD NOT SAVE THAT SONG ON THIS DEVICE, PLAYER."); continue; }
+      current = [...current, { id, name: file.name, size: file.size, url: URL.createObjectURL(file) }];
+      added++;
+    }
+    if (added > 0) {
+      setTracks(current); tracksRef.current = current;
+      sfx("open");
+      showToast(`🎵 ${added} SONG${added > 1 ? "S" : ""} ADDED (${current.length}/3). SHUFFLE READY, PLAYER.`);
+      if (musicOn) { setMusic(false, volume); playRandomTrack(); }
+    }
+  }
+  async function removeSong(id: string) {
+    const target = tracksRef.current.find((tr) => tr.id === id);
+    try { await deleteTrack(id); } catch {}
+    const next = tracksRef.current.filter((tr) => tr.id !== id);
+    if (target) URL.revokeObjectURL(target.url);
+    setTracks(next); tracksRef.current = next;
+    if (nowPlayingRef.current === id) {
+      nowPlayingRef.current = ""; setNowPlaying("");
+      if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
+      if (musicOn && next.length > 0) playRandomTrack();
+      else if (musicOn) setMusic(true, volume);
+    }
+    showToast(next.length === 0 ? "🎵 CUSTOM SONGS REMOVED — SYSTEM THEME RESTORED." : "🎵 SONG REMOVED, PLAYER.");
+  }
+  async function clearSongs() {
+    try { await clearTracks(); } catch {}
+    tracksRef.current.forEach((tr) => URL.revokeObjectURL(tr.url));
+    setTracks([]); tracksRef.current = [];
+    nowPlayingRef.current = ""; setNowPlaying("");
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
+    if (musicOn) setMusic(true, volume);
+    showToast("🎵 ALL CUSTOM SONGS REMOVED — SYSTEM THEME RESTORED.");
   }
   function toggleSfx() {
     const next = !sfxOn; setSfxOn(next); setSfxEnabled(next);
@@ -744,23 +869,48 @@ export default function Page() {
       }
     }, 450 * (log.length + 1));
   }
+  async function signOut() {
+    const c = getSupabase(rememberRef.current);
+    if (user?.email) setEmail(user.email);
+    try { await c?.auth.signOut(); } catch {}
+    try { localStorage.removeItem("solo-levelling-auth"); sessionStorage.removeItem("solo-levelling-auth"); } catch {}
+    setUser(null); userRef.current = null; setSyncStatus("local"); sfx("click");
+    showToast("SIGNED OUT. Email remembered for easy re-login.");
+  }
+  function scrollToLogin() {
+    if (s.awakened && tab !== "home") setTab("home");
+    setTimeout(() => {
+      document.getElementById("player-login")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      document.getElementById("player-login-email")?.focus({ preventScroll: true });
+    }, 80);
+  }
   async function auth(mode: string) {
     const client = getSupabase(remember);
     if (!client) return;
+    if (!email.trim() || !password) { sfx("error"); showToast("⚠️ ENTER EMAIL AND PASSWORD, PLAYER."); return; }
     rememberRef.current = remember;
     try {
       localStorage.setItem(REMEMBER_PREF_KEY, remember ? "1" : "0");
       if (remember && email.trim()) localStorage.setItem(REMEMBERED_EMAIL_KEY, email.trim());
       if (!remember) localStorage.removeItem(REMEMBERED_EMAIL_KEY);
     } catch {}
-    const fn = mode === "up" ? client.auth.signUp.bind(client.auth) : client.auth.signInWithPassword.bind(client.auth);
     if (!navigator.onLine) { sfx("error"); showToast("📴 OFFLINE — sign-in needs internet once. Your local record still works."); return; }
+    // Clear any stale session in the other storage so it cannot resurrect.
+    try { (remember ? sessionStorage : localStorage).removeItem("solo-levelling-auth"); } catch {}
+    const fn = mode === "up" ? client.auth.signUp.bind(client.auth) : client.auth.signInWithPassword.bind(client.auth);
     const { data, error } = await fn({ email: email.trim(), password });
     if (error) { sfx("error"); showToast("⚠️ " + error.message); return; }
+    if (mode === "up" && !data.session) {
+      sfx("open");
+      showToast("📧 ACCOUNT CREATED — CHECK YOUR EMAIL, TAP THE CONFIRM LINK, THEN SIGN IN HERE.");
+      return;
+    }
     if (data.user) {
       setUser(data.user); userRef.current = data.user; sfx("open"); setBurstKey(Date.now());
       await syncNow();
-      showToast("PLAYER RECORD SYNCED WITH THE SYSTEM.");
+      showToast(stateRef.current.awakened
+        ? "☁️ PLAYER RECORD LOADED. Welcome back, Player."
+        : "☁️ SIGNED IN. Complete your Awakening — progress will sync to every device.");
     } else showToast("CHECK YOUR EMAIL TO CONFIRM, PLAYER.");
   }
   const doneCount = s.doneDaily.length;
@@ -781,6 +931,31 @@ export default function Page() {
     : syncStatus === "synced" ? "✅ SYNCED — progress follows you on any device"
     : supabaseConfigured ? "💾 LOCAL SAVE ACTIVE — sign in once online to sync devices"
     : "💾 SIMULATION MODE — data stays in this browser";
+  const loginPanel = (
+    <div className="panel login-panel" id="player-login">
+      <p className="sys">☁️ Cloud Record</p>
+      <h2>RETURNING PLAYER?</h2>
+      <p className="small muted">Sign in to load your record on this device — same account on laptop, mobile and web, one shared progress. New here? Register once, confirm your email, then sign in.</p>
+      <label>Email</label>
+      <input id="player-login-email" type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
+      <label>Password</label>
+      <div className="pw-wrap">
+        <input type={showPw ? "text" : "password"} autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 8 chars"
+          onKeyDown={(e) => { if (e.key === "Enter") auth("in"); }} />
+        <button type="button" className="pw-eye" onClick={() => setShowPw(!showPw)}
+          aria-label={showPw ? "Hide password" : "Show password"} aria-pressed={showPw} title={showPw ? "Hide password" : "Show password"}>
+          {showPw ? "🙈" : "👁️"}
+        </button>
+      </div>
+      <label className="remember-row">
+        <input type="checkbox" checked={remember} onChange={(e) => { setRemember(e.target.checked); rememberRef.current = e.target.checked; try { localStorage.setItem(REMEMBER_PREF_KEY, e.target.checked ? "1" : "0"); } catch {} }} />
+        <span className="remember-box" aria-hidden="true">{remember ? "✓" : ""}</span>
+        Remember me — stay signed in on this device
+      </label>
+      <p className="muted small">{remember ? "Session persists after closing the browser; email is remembered for easy re-login." : "Session-only: you will be signed out when this browser closes."} Sign-in needs internet once; after that this device works offline and syncs on reconnect.</p>
+      <div className="row"><button className="btn gold" onClick={() => auth("in")}>☁️ Sign In — Load My Record</button><button className="btn ghost" onClick={() => auth("up")}>Register</button></div>
+    </div>
+  );
   if (!loaded) return <main><p className="sys">&gt;_ SYSTEM INITIALIZATION…</p></main>;
   return (
     <div className={theme}>
@@ -807,6 +982,17 @@ export default function Page() {
           <span className="sync-dot" aria-hidden="true" />
           <span>{syncLabel}</span>
         </div>
+        {supabaseConfigured && (
+          <div className="accountbar">
+            {user ? <>
+              <span className="small">☁️ Signed in as <b>{user.email}</b></span>
+              <button className="btn ghost small-btn" onClick={signOut}>Sign Out</button>
+            </> : <>
+              <span className="small">☁️ Not signed in — progress is only on this device.</span>
+              <button className="btn gold small-btn" onClick={scrollToLogin}>SIGN IN</button>
+            </>}
+          </div>
+        )}
         <div className="audiobar" role="group" aria-label="Music and sound controls">
           <button className={"btn ghost small-btn" + (musicOn ? " glow-on" : "")} onClick={toggleMusic} aria-pressed={musicOn}>
             {musicOn ? "🎵 MUSIC ON" : "🎵 MUSIC OFF"}
@@ -818,8 +1004,46 @@ export default function Page() {
           <button className="btn ghost small-btn" onClick={toggleSfx} aria-pressed={sfxOn}>{sfxOn ? "🔊 SFX ON" : "🔇 SFX OFF"}</button>
           <span className="muted small keys-hint">Keys 1–6 switch tabs</span>
         </div>
+        <div className="songbar">
+          <div className="row" style={{ alignItems: "center" }}>
+            <label className="btn ghost small-btn" style={{ cursor: "pointer" }}>
+              🎧 UPLOAD YOUR SONG ({tracks.length}/3)
+              <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.flac" multiple hidden
+                onChange={(e) => { uploadSongs(e.target.files); e.target.value = ""; }} />
+            </label>
+            {tracks.length > 0 && (
+              <button className="btn ghost small-btn" onClick={() => { if (!musicOn) toggleMusic(); else playRandomTrack(nowPlayingRef.current); }}>⏭️ NEXT (RANDOM)</button>
+            )}
+            {tracks.length > 0 && <button className="btn ghost small-btn" onClick={clearSongs}>REMOVE ALL</button>}
+          </div>
+          {tracks.length > 0 ? (
+            <>
+              <p className="small" style={{ margin: "6px 0 2px" }}>
+                {musicOn && nowPlaying
+                  ? <>▶️ Now playing (shuffle): <b>{tracks.find((tr) => tr.id === nowPlaying)?.name}</b></>
+                  : "🎵 Your songs are ready — tap MUSIC ON and the System shuffles them, one at a time."}
+              </p>
+              {tracks.map((tr) => (
+                <p key={tr.id} className="small muted" style={{ margin: "2px 0" }}>
+                  {tr.id === nowPlaying && musicOn ? "▶️" : "🎵"} {tr.name} ({(tr.size / 1048576).toFixed(1)}MB){" "}
+                  <button className="btn ghost small-btn" onClick={() => removeSong(tr.id)} aria-label={`Remove ${tr.name}`}>✕</button>
+                </p>
+              ))}
+            </>
+          ) : (
+            <p className="small muted" style={{ margin: "6px 0 2px" }}>Upload up to 3 of your own songs (max 30MB each) and the System will shuffle them as your BGM.</p>
+          )}
+          <p className="small muted" style={{ margin: "2px 0 0" }}>Custom songs stay on this device only (they work offline) — laptop and mobile can each have their own. Progress still syncs across devices.</p>
+        </div>
         {!s.awakened ? (
-          <Onboarding s={s} onError={showToast} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
+          <>
+            {supabaseConfigured && !user && loginPanel}
+            {supabaseConfigured && user && (
+              <div className="panel login-panel"><p className="sys">☁️ Cloud Record Linked</p>
+              <p className="small">Signed in as <b>{user.email}</b>. No cloud record found yet — complete your Awakening below and your progress will save to the cloud for every device.</p></div>
+            )}
+            <Onboarding s={s} onError={showToast} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
+          </>
         ) : (
           <div key={tab} className="page-enter">
             {tab === "home" && (
@@ -908,28 +1132,8 @@ export default function Page() {
                     {supabaseConfigured ? (
                       user ? <>
                         <p className="small">☁️ Synced as {user.email}. Progress follows you on any device, and this device keeps working offline — changes sync when internet returns.</p>
-                        <button className="btn ghost" onClick={async () => { const c = getSupabase(rememberRef.current); if (user?.email) setEmail(user.email); await c?.auth.signOut(); setUser(null); userRef.current = null; setSyncStatus("local"); sfx("click"); showToast("SIGNED OUT. Email remembered for easy re-login."); }}>Sign Out</button>
-                      </> : <>
-                        <p className="small muted">Sign in once while online to sync across devices. After that, this device works offline and syncs on reconnect. Without sign-in, data stays in this browser.</p>
-                        <label>Email</label>
-                        <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
-                        <label>Password</label>
-                        <div className="pw-wrap">
-                          <input type={showPw ? "text" : "password"} autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 8 chars"
-                            onKeyDown={(e) => { if (e.key === "Enter") auth("in"); }} />
-                          <button type="button" className="pw-eye" onClick={() => setShowPw(!showPw)}
-                            aria-label={showPw ? "Hide password" : "Show password"} aria-pressed={showPw} title={showPw ? "Hide password" : "Show password"}>
-                            {showPw ? "🙈" : "👁️"}
-                          </button>
-                        </div>
-                        <label className="remember-row">
-                          <input type="checkbox" checked={remember} onChange={(e) => { setRemember(e.target.checked); rememberRef.current = e.target.checked; try { localStorage.setItem(REMEMBER_PREF_KEY, e.target.checked ? "1" : "0"); } catch {} }} />
-                          <span className="remember-box" aria-hidden="true">{remember ? "✓" : ""}</span>
-                          Remember me — stay signed in on this device
-                        </label>
-                        <p className="muted small">{remember ? "Session persists after closing the browser; email is remembered for easy re-login." : "Session-only: you will be signed out when this browser closes."}</p>
-                        <div className="row"><button className="btn" onClick={() => auth("in")}>Sign In</button><button className="btn ghost" onClick={() => auth("up")}>Register</button></div>
-                      </>
+                        <button className="btn ghost" onClick={signOut}>Sign Out</button>
+                      </> : loginPanel
                     ) : <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
                     <hr style={{ borderColor: "rgba(53,214,255,.25)" }} />
                     <p className="sys">📸 Profile Picture</p>
@@ -938,7 +1142,7 @@ export default function Page() {
                     <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={s.avatar === a && !s.avatarImage ? "on" : ""} onClick={() => persist({ ...s, avatar: a, avatarImage: "" })}>{a}</button>)}</div>
                     <div className="row">
                       <button className="btn ghost" onClick={() => persist({ ...s, awakened: false })}>Replay Awakening</button>
-                      <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); }}>Reset</button>
+                      <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) { forceUploadRef.current = true; persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); } }}>Reset</button>
                     </div>
                   </div>
                 </div>
