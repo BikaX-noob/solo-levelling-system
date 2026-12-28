@@ -897,8 +897,13 @@ export default function Page() {
     if (!navigator.onLine) { sfx("error"); showToast("📴 OFFLINE — sign-in needs internet once. Your local record still works."); return; }
     // Clear any stale session in the other storage so it cannot resurrect.
     try { (remember ? sessionStorage : localStorage).removeItem("solo-levelling-auth"); } catch {}
-    const fn = mode === "up" ? client.auth.signUp.bind(client.auth) : client.auth.signInWithPassword.bind(client.auth);
-    const { data, error } = await fn({ email: email.trim(), password });
+    // Confirmation links must return to the site the Player registered from
+    // (production, preview, or localhost dev) — never Supabase's Site URL
+    // default, which points at localhost and dead-ends on phones.
+    const emailRedirectTo = typeof window !== "undefined" ? window.location.origin : undefined;
+    const { data, error } = mode === "up"
+      ? await client.auth.signUp({ email: email.trim(), password, options: { emailRedirectTo } })
+      : await client.auth.signInWithPassword({ email: email.trim(), password });
     if (error) { sfx("error"); showToast("⚠️ " + error.message); return; }
     if (mode === "up" && !data.session) {
       sfx("open");
