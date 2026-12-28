@@ -46,6 +46,23 @@ saved in the browser's localStorage. It works immediately on Vercel this way.
 Never commit real keys. `.env.example` shows the variable names only; the anon
 key is safe for the browser because RLS protects the data.
 
+## Offline mode (PWA)
+
+Open the app **once with internet** on each device (and sign in once there).
+The service worker (`public/sw.js`) precaches the app shell, the hashed
+Next.js assets and the HUD fonts, so afterwards the System opens and plays
+fully offline — quests, stats, inventory, shop, monsters, everything.
+Optionally install it: browser menu → **Install app / Add to Home Screen**.
+
+- Every action saves instantly to `localStorage` with a `lastModified`
+  timestamp and a dirty flag (`solo-levelling-state-meta`).
+- The HUD shows the state: **OFFLINE MODE**, **SYNCING**, **SYNCED**, etc.
+- On reconnect, the local timestamp is compared with the cloud row's
+  `updated_at`; the newer record wins. Offline progress uploads, and a stale
+  device downloads instead of overwriting newer progress.
+- A previously signed-in device opens offline with its cached session/local
+  record. A brand-new device still needs internet for its first sign-in.
+
 ## Deploy on Vercel
 
 1. Push this repo to GitHub.

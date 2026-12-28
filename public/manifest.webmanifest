@@ -1,15 +1,1 @@
-{
-  "name": "THE SYSTEM // Player HUD",
-  "short_name": "Solo System",
-  "description": "Solo Levelling System — daily quests, levels, monsters and rewards. ARISE.",
-  "start_url": "/",
-  "scope": "/",
-  "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#020610",
-  "theme_color": "#020610",
-  "icons": [
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
-  ]
-}
+{"background_color":"#020610","categories":["productivity","health","education"],"description":"Solo Levelling System — daily quests, levels, monsters and rewards. Works offline after first load; progress syncs when internet returns. ARISE.","display":"standalone","icons":[{"purpose":"any","sizes":"any","src":"/icon.svg","type":"image/svg+xml"},{"purpose":"maskable","sizes":"any","src":"/icon.svg","type":"image/svg+xml"}],"id":"/","lang":"en","name":"THE SYSTEM // Player HUD","scope":"/","short_name":"Solo System","start_url":"/","theme_color":"#020610"}

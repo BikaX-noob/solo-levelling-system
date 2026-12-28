@@ -174,3 +174,14 @@ h1{animation:titleGlow 3s ease-in-out infinite}
 .pfp-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
 .pfp-input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
 .home-title{display:flex;align-items:center;gap:14px}
+
+/* Offline / sync status indicator */
+.syncbar{display:flex;align-items:center;gap:9px;margin:8px 0 2px;padding:8px 12px;border:1px solid rgba(53,214,255,.35);background:rgba(6,18,38,.7);clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px);font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--cyan)}
+.sync-dot{width:9px;height:9px;flex:0 0 9px;border-radius:50%;background:var(--cyan);box-shadow:0 0 10px var(--cyan)}
+.syncbar.synced{border-color:rgba(61,255,158,.55);color:var(--green)}
+.syncbar.synced .sync-dot{background:var(--green);box-shadow:0 0 10px var(--green)}
+.syncbar.offline,.syncbar.pending{border-color:rgba(255,211,77,.6);color:var(--gold)}
+.syncbar.offline .sync-dot,.syncbar.pending .sync-dot{background:var(--gold);box-shadow:0 0 10px var(--gold);animation:navGlow 1.6s ease-in-out infinite}
+.syncbar.syncing .sync-dot{animation:navGlow .7s ease-in-out infinite}
+.syncbar.error{border-color:rgba(255,77,109,.65);color:#ff9db1}
+.syncbar.error .sync-dot{background:var(--danger);box-shadow:0 0 10px var(--danger)}

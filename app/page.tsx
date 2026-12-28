@@ -164,6 +164,12 @@ function pick<T>(arr: T[], seed: string): T { return arr[Math.floor(seedRand(see
 function istDate(d = new Date()) { return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(d); }
 function istHour() { return Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", hour12: false }).format(new Date())); }
 function weekKeyOf(dateStr: string) { const d = new Date(dateStr + "T00:00:00Z"); const day = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - day); return d.toISOString().slice(0, 10); }
+function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ]);
+}
 function grind(lvl: number, cal: string) {
   const base = cal === "HARDCORE+" ? 40 : cal === "HARDCORE" ? 30 : 20;
   const reps = Math.min(100, base + (lvl - 1) * 2);
@@ -232,6 +238,13 @@ export default function Page() {
   const rememberRef = useRef(true);
   const [battle, setBattle] = useState<{ m: any; log: string[]; php: number; mhp: number; over: boolean } | null>(null);
   const saveTimer = useRef<any>(null);
+  const [online, setOnline] = useState(true);
+  const [syncStatus, setSyncStatus] = useState<"synced" | "syncing" | "pending" | "offline" | "local" | "error">("local");
+  const userRef = useRef<any>(null);
+  const stateRef = useRef<State>(s);
+  const metaRef = useRef<{ lastModified: number; dirty: boolean; userId?: string }>({ lastModified: 0, dirty: false });
+  const syncingRef = useRef(false);
+  const syncQueuedRef = useRef(false);
   const today = istDate(); const wk = weekKeyOf(today); const mk = today.slice(0, 7);
   const { rank, title, theme } = rankOf(s.level);
   const g = grind(s.level, s.calibration);
@@ -249,15 +262,122 @@ export default function Page() {
   const emergencyActive = istHour() >= emergencyHour && s.emergencyDone !== today;
 
   function showToast(msg: string) { setToast(msg); setTimeout(() => setToast(""), 4200); }
+  /* ---- offline-first persistence + timestamp sync ----
+     Every action saves to localStorage immediately with a monotonic
+     lastModified stamp and a dirty flag. When online, syncNow() compares
+     that stamp with the cloud row's updated_at: newer state wins, so an
+     offline device uploads on reconnect and a stale device downloads
+     instead of overwriting newer progress. */
+  function saveMeta() {
+    try { localStorage.setItem("solo-levelling-state-meta", JSON.stringify(metaRef.current)); } catch {}
+  }
+  function saveLocal(next: State) {
+    try { localStorage.setItem("solo-levelling-state", JSON.stringify(next)); } catch {}
+    saveMeta();
+  }
+  function applyRollover(input: State): { state: State; changed: boolean } {
+    const st: State = { ...input, inventory: input.inventory.map((i) => ({ ...i })) };
+    let changed = false;
+    if (st.lastDate && st.lastDate !== today) {
+      changed = true;
+      const missed = st.doneDaily.length < 4;
+      const shield = st.inventory.find((i) => i.id === "shield" && i.qty > 0);
+      const rest = st.inventory.find((i) => i.id === "rest" && i.qty > 0);
+      if (!missed) st.streak += 1;
+      else if (shield) { shield.qty -= 1; }
+      else if (rest) { rest.qty -= 1; }
+      else { st.streak = 0; st.penalty = true; }
+      st.doneDaily = []; st.fightsToday = 0; st.fatigue = Math.max(0, st.fatigue - 60);
+      st.hp = Math.min(100, st.hp + 40); st.mp = 100;
+    }
+    if (st.weekKey !== wk) { st.doneWeekly = []; st.weekKey = wk; changed = true; }
+    if (st.monthKey !== mk) { st.doneMonthly = []; st.monthKey = mk; changed = true; }
+    if (st.lastDate !== today) { st.lastDate = today; changed = true; }
+    const before = st.inventory.length;
+    st.inventory = st.inventory.filter((i) => i.qty > 0);
+    if (st.inventory.length !== before) changed = true;
+    return { state: st, changed };
+  }
   function persist(next: State) {
     setS(next);
-    try { localStorage.setItem("solo-levelling-state", JSON.stringify(next)); } catch {}
-    const client = getSupabase(rememberRef.current);
-    if (client && user) {
+    stateRef.current = next;
+    metaRef.current = {
+      lastModified: Math.max(Date.now(), metaRef.current.lastModified + 1),
+      dirty: true,
+      userId: userRef.current?.id ?? metaRef.current.userId,
+    };
+    saveLocal(next);
+    if (!navigator.onLine) setSyncStatus("offline");
+    else if (userRef.current) {
+      setSyncStatus("pending");
       clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(async () => {
-        await client.from("player_state").upsert({ user_id: user.id, player_name: next.name, state: next });
-      }, 600);
+      saveTimer.current = setTimeout(() => { syncNow(); }, 700);
+    } else setSyncStatus("local");
+  }
+  async function uploadState(client: any, u: any, snapshot: State, modifiedAt: number) {
+    const { data, error } = await withTimeout<any>(
+      client.from("player_state").upsert({ user_id: u.id, player_name: snapshot.name, state: snapshot }).select("updated_at").maybeSingle(),
+      12000
+    );
+    if (error) throw error;
+    const serverAt = data?.updated_at ? Date.parse(data.updated_at) : Date.now();
+    if (metaRef.current.lastModified === modifiedAt) {
+      metaRef.current = { lastModified: Math.max(modifiedAt, serverAt), dirty: false, userId: u.id };
+      saveMeta();
+      setSyncStatus("synced");
+    } else {
+      // Player kept playing during the upload: stay dirty and sync again.
+      metaRef.current = { ...metaRef.current, dirty: true, userId: u.id };
+      saveMeta();
+      setSyncStatus("pending");
+      syncQueuedRef.current = true;
+    }
+  }
+  async function syncNow() {
+    const client = getSupabase(rememberRef.current);
+    const u = userRef.current;
+    if (!client || !u) { setSyncStatus("local"); return; }
+    if (!navigator.onLine) { setSyncStatus("offline"); return; }
+    if (syncingRef.current) { syncQueuedRef.current = true; return; }
+    syncingRef.current = true;
+    setSyncStatus("syncing");
+    try {
+      const { data: row, error } = await withTimeout<any>(
+        client.from("player_state").select("state, updated_at").eq("user_id", u.id).maybeSingle(),
+        12000
+      );
+      if (error) throw error;
+      const cloudAt = row?.updated_at ? Date.parse(row.updated_at) : 0;
+      const meta = metaRef.current;
+      const differentUser = Boolean(meta.userId && meta.userId !== u.id);
+      if (row?.state && (differentUser || cloudAt > meta.lastModified)) {
+        const { state: adopted, changed } = applyRollover({ ...fresh(), ...row.state });
+        setS(adopted);
+        stateRef.current = adopted;
+        metaRef.current = {
+          lastModified: changed ? Math.max(Date.now(), cloudAt + 1) : cloudAt,
+          dirty: changed,
+          userId: u.id,
+        };
+        saveLocal(adopted);
+        if (changed) await uploadState(client, u, adopted, metaRef.current.lastModified);
+        else setSyncStatus("synced");
+      } else if (meta.dirty || !row || meta.lastModified > cloudAt) {
+        await uploadState(client, u, stateRef.current, meta.lastModified);
+      } else {
+        metaRef.current = { ...meta, dirty: false, userId: u.id };
+        saveMeta();
+        setSyncStatus("synced");
+      }
+    } catch {
+      // Offline or unreachable cloud: local progress is already saved.
+      setSyncStatus(navigator.onLine ? "error" : "offline");
+    } finally {
+      syncingRef.current = false;
+      if (syncQueuedRef.current) {
+        syncQueuedRef.current = false;
+        setTimeout(() => { syncNow(); }, 400);
+      }
     }
   }
   function logHistory(next: State, exp: number, gold: number, doneDelta = 0) {
@@ -294,11 +414,15 @@ export default function Page() {
     const ex = state.inventory.find((i) => i.id === item.id && i.kind !== "equipment");
     if (ex) ex.qty += 1; else state.inventory.push({ ...item, qty: 1 });
   }
-  /* ---- load + rollover ---- */
+  /* ---- load + rollover (offline-first) ---- */
   useEffect(() => {
     (async () => {
       let st: State | null = null;
       try { const raw = localStorage.getItem("solo-levelling-state"); if (raw) st = { ...fresh(), ...JSON.parse(raw) }; } catch {}
+      try {
+        const rawMeta = localStorage.getItem("solo-levelling-state-meta");
+        if (rawMeta) metaRef.current = { lastModified: 0, dirty: false, ...JSON.parse(rawMeta) };
+      } catch {}
       // Remember-me prefs + audio prefs + remembered email prefill
       let rememberPref = true;
       try {
@@ -309,45 +433,83 @@ export default function Page() {
         if (!Number.isNaN(vol)) setVolume(Math.min(1, Math.max(0, vol)));
         const sfxPref = localStorage.getItem("solo-sfx") !== "0";
         setSfxOn(sfxPref); setSfxEnabled(sfxPref);
-        // Music preference remembered, but playback starts on first interaction (autoplay-safe)
         if (localStorage.getItem("solo-music") === "1") setMusicOn(true);
         setNotifEmergency(localStorage.getItem("solo-notif-emergency") !== "0");
         setNotifDaily(localStorage.getItem("solo-notif-daily") === "1");
         setDailyTime(localStorage.getItem("solo-notif-daily-time") || "08:00");
       } catch {}
       setRemember(rememberPref); rememberRef.current = rememberPref;
+      setOnline(navigator.onLine);
+      // Cached session fallback: a previously signed-in device must open
+      // offline with its local record, never get locked out.
+      const cachedUser = (() => {
+        try {
+          const raw = localStorage.getItem("solo-levelling-auth") || sessionStorage.getItem("solo-levelling-auth");
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          return parsed?.user ?? parsed?.currentSession?.user ?? null;
+        } catch { return null; }
+      })();
       const client = getSupabase(rememberPref);
-      if (client) {
-        const { data } = await client.auth.getSession();
-        if (data.session?.user) {
-          setUser(data.session.user);
-          const { data: row } = await client.from("player_state").select("state").eq("user_id", data.session.user.id).maybeSingle();
-          if (row?.state) st = { ...fresh(), ...row.state };
-        }
-        client.auth.onAuthStateChange((_e, session) => setUser(session?.user ?? null));
+      let sessionUser: any = null;
+      if (client && navigator.onLine) {
+        try {
+          const { data } = await withTimeout(client.auth.getSession(), 6000);
+          sessionUser = data.session?.user ?? null;
+        } catch { sessionUser = null; }
       }
-      if (st) {
-        // midnight Asia/Kolkata rollover
-        if (st.lastDate && st.lastDate !== today) {
-          const missed = st.doneDaily.length < 4;
-          const shield = st.inventory.find((i) => i.id === "shield" && i.qty > 0);
-          const rest = st.inventory.find((i) => i.id === "rest" && i.qty > 0);
-          if (!missed) st.streak += 1;
-          else if (shield) { shield.qty -= 1; }
-          else if (rest) { rest.qty -= 1; }
-          else { st.streak = 0; st.penalty = true; }
-          st.doneDaily = []; st.fightsToday = 0; st.fatigue = Math.max(0, st.fatigue - 60);
-          st.hp = Math.min(100, st.hp + 40); st.mp = 100;
+      const effectiveUser = sessionUser ?? cachedUser;
+      if (effectiveUser) { setUser(effectiveUser); userRef.current = effectiveUser; }
+      if (client) {
+        client.auth.onAuthStateChange((_e, session) => {
+          setUser(session?.user ?? null);
+          userRef.current = session?.user ?? null;
+          if (session?.user && navigator.onLine) setTimeout(() => { syncNow(); }, 300);
+          if (!session?.user) setSyncStatus("local");
+        });
+      }
+      if (st) { setS(st); stateRef.current = st; }
+      if (client && effectiveUser && navigator.onLine) {
+        // Newer state wins (local lastModified vs cloud updated_at).
+        await syncNow();
+      } else if (st) {
+        const { state: rolled, changed } = applyRollover(st);
+        setS(rolled);
+        stateRef.current = rolled;
+        if (changed) {
+          metaRef.current = {
+            lastModified: Math.max(Date.now(), metaRef.current.lastModified + 1),
+            dirty: true,
+            userId: effectiveUser?.id ?? metaRef.current.userId,
+          };
         }
-        if (st.weekKey !== wk) { st.doneWeekly = []; st.weekKey = wk; }
-        if (st.monthKey !== mk) { st.doneMonthly = []; st.monthKey = mk; }
-        st.lastDate = today;
-        st.inventory = st.inventory.filter((i) => i.qty > 0);
-        setS(st);
-        try { localStorage.setItem("solo-levelling-state", JSON.stringify(st)); } catch {}
+        saveLocal(rolled);
+        setSyncStatus(!navigator.onLine ? "offline" : effectiveUser ? "pending" : "local");
+      } else {
+        setSyncStatus(!navigator.onLine ? "offline" : "local");
       }
       setLoaded(true);
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /* ---- online/offline + reconnect sync ---- */
+  useEffect(() => {
+    const onOnline = () => { setOnline(true); syncNow(); };
+    const onOffline = () => { setOnline(false); setSyncStatus("offline"); };
+    const onVisible = () => { if (document.visibilityState === "visible" && navigator.onLine) syncNow(); };
+    setOnline(navigator.onLine);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisible);
+    const retry = setInterval(() => {
+      if (navigator.onLine && metaRef.current.dirty && userRef.current) syncNow();
+    }, 60000);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisible);
+      clearInterval(retry);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   /* ---- keyboard shortcuts 1-6 + autoplay-safe music resume ---- */
@@ -364,7 +526,7 @@ export default function Page() {
       window.removeEventListener("pointerdown", resumeMusic);
       window.removeEventListener("keydown", resumeMusic);
     };
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).then((reg) => reg.update()).catch(() => {});
     if ("Notification" in window) setNotifPerm(Notification.permission);
     window.addEventListener("keydown", onKey);
     window.addEventListener("pointerdown", resumeMusic);
@@ -392,7 +554,7 @@ export default function Page() {
   /* Reminder scheduler: checks every 30s while the app is open.
      Emergency spawn, 2h-before-midnight and 30-min-before-midnight warnings,
      plus an optional daily quest reminder at the chosen IST time. */
-  const stateRef = useRef(s); stateRef.current = s;
+  stateRef.current = s;
   useEffect(() => {
     const check = () => {
       if (!("Notification" in window) || Notification.permission !== "granted") return;
@@ -592,13 +754,13 @@ export default function Page() {
       if (!remember) localStorage.removeItem(REMEMBERED_EMAIL_KEY);
     } catch {}
     const fn = mode === "up" ? client.auth.signUp.bind(client.auth) : client.auth.signInWithPassword.bind(client.auth);
+    if (!navigator.onLine) { sfx("error"); showToast("📴 OFFLINE — sign-in needs internet once. Your local record still works."); return; }
     const { data, error } = await fn({ email: email.trim(), password });
     if (error) { sfx("error"); showToast("⚠️ " + error.message); return; }
     if (data.user) {
-      setUser(data.user); sfx("open"); setBurstKey(Date.now());
-      const { data: row } = await client.from("player_state").select("state").eq("user_id", data.user.id).maybeSingle();
-      if (row?.state) { setS({ ...fresh(), ...row.state }); showToast("PLAYER RECORD LOADED FROM THE SYSTEM."); }
-      else { await client.from("player_state").upsert({ user_id: data.user.id, player_name: s.name, state: s }); showToast("PLAYER RECORD SAVED TO THE SYSTEM."); }
+      setUser(data.user); userRef.current = data.user; sfx("open"); setBurstKey(Date.now());
+      await syncNow();
+      showToast("PLAYER RECORD SYNCED WITH THE SYSTEM.");
     } else showToast("CHECK YOUR EMAIL TO CONFIRM, PLAYER.");
   }
   const doneCount = s.doneDaily.length;
@@ -611,6 +773,14 @@ export default function Page() {
         : istHour() >= 20
           ? "Player, the day is ending and quests remain. Your future self is watching."
           : "A new day. New quests. The Weakest Hunter becomes the Monarch one day at a time.";
+  const syncLabel = !online
+    ? "📴 OFFLINE MODE — progress saved on this device"
+    : syncStatus === "syncing" ? "🔄 SYNCING PLAYER RECORD…"
+    : syncStatus === "pending" ? "💾 CHANGES SAVED ON THIS DEVICE — syncing…"
+    : syncStatus === "error" ? "⚠️ SYNC PAUSED — progress saved on this device, will retry"
+    : syncStatus === "synced" ? "✅ SYNCED — progress follows you on any device"
+    : supabaseConfigured ? "💾 LOCAL SAVE ACTIVE — sign in once online to sync devices"
+    : "💾 SIMULATION MODE — data stays in this browser";
   if (!loaded) return <main><p className="sys">&gt;_ SYSTEM INITIALIZATION…</p></main>;
   return (
     <div className={theme}>
@@ -632,7 +802,11 @@ export default function Page() {
         </div>
       )}
       <main>
-        <p className="sys">&gt;_ THE SYSTEM // PLAYER HUD {supabaseConfigured ? (user ? "· CLOUD RECORD SYNCED" : "· CLOUD AVAILABLE") : "· SIMULATION MODE — DATA STAYS IN THIS BROWSER"}</p>
+        <p className="sys">&gt;_ THE SYSTEM // PLAYER HUD {supabaseConfigured ? (user ? "· CLOUD RECORD LINKED" : "· CLOUD AVAILABLE") : "· SIMULATION MODE — DATA STAYS IN THIS BROWSER"}</p>
+        <div className={"syncbar " + (!online ? "offline" : syncStatus)} role="status" aria-live="polite">
+          <span className="sync-dot" aria-hidden="true" />
+          <span>{syncLabel}</span>
+        </div>
         <div className="audiobar" role="group" aria-label="Music and sound controls">
           <button className={"btn ghost small-btn" + (musicOn ? " glow-on" : "")} onClick={toggleMusic} aria-pressed={musicOn}>
             {musicOn ? "🎵 MUSIC ON" : "🎵 MUSIC OFF"}
@@ -733,10 +907,10 @@ export default function Page() {
                     <h2>PLAYER RECORD</h2>
                     {supabaseConfigured ? (
                       user ? <>
-                        <p className="small">☁️ Synced as {user.email}. Progress follows you on any device.</p>
-                        <button className="btn ghost" onClick={async () => { const c = getSupabase(rememberRef.current); if (user?.email) setEmail(user.email); await c?.auth.signOut(); setUser(null); sfx("click"); showToast("SIGNED OUT. Email remembered for easy re-login."); }}>Sign Out</button>
+                        <p className="small">☁️ Synced as {user.email}. Progress follows you on any device, and this device keeps working offline — changes sync when internet returns.</p>
+                        <button className="btn ghost" onClick={async () => { const c = getSupabase(rememberRef.current); if (user?.email) setEmail(user.email); await c?.auth.signOut(); setUser(null); userRef.current = null; setSyncStatus("local"); sfx("click"); showToast("SIGNED OUT. Email remembered for easy re-login."); }}>Sign Out</button>
                       </> : <>
-                        <p className="small muted">Sign in to sync across devices. Without it, data stays in this browser.</p>
+                        <p className="small muted">Sign in once while online to sync across devices. After that, this device works offline and syncs on reconnect. Without sign-in, data stays in this browser.</p>
                         <label>Email</label>
                         <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="hunter@example.com" />
                         <label>Password</label>
