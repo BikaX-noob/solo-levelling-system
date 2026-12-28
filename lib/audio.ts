@@ -10,7 +10,7 @@ let step = 0;
 let nextTime = 0;
 let musicOn = false;
 let sfxOn = true;
-let volume = 0.5;
+let volume = 1; // full app volume — no in-app bar; device buttons set loudness
 
 const BPM = 116;
 const STEP_DUR = 60 / BPM / 4; // 16th notes
@@ -138,8 +138,7 @@ function scheduler() {
   }
 }
 
-export function setMusic(on: boolean, vol?: number) {
-  if (vol !== undefined) volume = Math.min(1, Math.max(0, vol));
+export function setMusic(on: boolean) {
   musicOn = on;
   if (!on) {
     if (timer) { clearInterval(timer); timer = null; }
@@ -153,10 +152,6 @@ export function setMusic(on: boolean, vol?: number) {
     scheduler();
     timer = setInterval(scheduler, 40);
   }
-}
-export function setMusicVolume(vol: number) {
-  volume = Math.min(1, Math.max(0, vol));
-  if (musicOn && musicGain && ctx) musicGain.gain.setTargetAtTime(volume * 0.5, ctx.currentTime, 0.05);
 }
 export function setSfxEnabled(on: boolean) { sfxOn = on; }
 

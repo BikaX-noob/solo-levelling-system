@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getSupabase, supabaseConfigured, REMEMBER_PREF_KEY, REMEMBERED_EMAIL_KEY } from "@/lib/supabase";
-import { setMusic, setMusicVolume, setSfxEnabled, sfx } from "@/lib/audio";
+import { setMusic, setSfxEnabled, sfx } from "@/lib/audio";
 import { listTracks, putTrack, deleteTrack, clearTracks } from "@/lib/customMusic";
 type CustomTrack = { id: string; name: string; size: number; url: string };
 
@@ -54,12 +54,34 @@ function rankOf(lvl: number) {
   return { rank: "E", title: "Weakest Hunter", theme: "theme-weak" };
 }
 const SHADOWS = [
-  { name: "Igris", lvl: 10, icon: "🗡️", bonus: "+5% EXP" },
-  { name: "Tank", lvl: 25, icon: "🐻", bonus: "+10% gold" },
-  { name: "Beru", lvl: 50, icon: "🐜", bonus: "+10% EXP, ARISE" },
-  { name: "Kaisel", lvl: 100, icon: "🐉", bonus: "Monarch's mount" },
-  { name: "???", lvl: 999, icon: "❓", bonus: "Mystery slot" },
+  { name: "Igris", lvl: 10, icon: "🗡️", bonus: "+5% EXP", power: "Blood-Red Commander: every quest and battle grants +5% EXP." },
+  { name: "Tank", lvl: 25, icon: "🐻", bonus: "+10% gold", power: "The great bear hauls your spoils: +10% gold from every reward." },
+  { name: "Beru", lvl: 50, icon: "🐜", bonus: "+10% EXP, ARISE", power: "Ant King devotion: +10% EXP on everything, and the ARISE awakening." },
+  { name: "Kaisel", lvl: 100, icon: "🐉", bonus: "Monarch's mount", power: "The Monarch's dragon mount: Shadow Monarch form, maximum System power." },
+  { name: "???", lvl: 999, icon: "❓", bonus: "Mystery slot", power: "A shadow even the System has not named yet." },
 ];
+/* Goal progress from real tracked signals only: linked stat growth
+   (base 10 -> 100), flute stages cleared, day streak, player level,
+   and recorded quest-completion rate in history. */
+function goalProgress(goal: string, s: State): number {
+  const g = goal.toLowerCase();
+  const statPct = (v: number) => Math.min(100, Math.max(0, ((v - 10) / 90) * 100));
+  let pct: number;
+  if (g.includes("flute")) pct = (s.fluteStage / FLUTE.length) * 100;
+  else if (g.includes("discipline") || g.includes("honesty")) pct = Math.min(100, (s.streak / 30) * 100);
+  else if (g.includes("better life")) pct = Math.min(100, s.level);
+  else if (g.includes("peace")) {
+    const done = s.history.reduce((a, h) => a + h.done, 0);
+    const total = s.history.reduce((a, h) => a + h.total, 0);
+    pct = total > 0 ? (done / total) * 100 : 0;
+  }
+  else if (g.includes("study") || g.includes("smart")) pct = statPct(s.stats.INT);
+  else if (g.includes("fit") || g.includes("body")) pct = statPct(s.stats.STR);
+  else if (g.includes("junk") || g.includes("diet") || g.includes("habit")) pct = statPct(s.stats.VIT);
+  else if (g.includes("partner")) pct = statPct(s.stats.CHA);
+  else pct = Math.min(100, s.level);
+  return Math.round(pct);
+}
 /* ============================== Quest pools ============================== */
 const POOLS: Record<string, Quest[]> = {
   STR: [
@@ -257,7 +279,6 @@ export default function Page() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const tracksRef = useRef<CustomTrack[]>([]);
   const nowPlayingRef = useRef<string>("");
-  const [volume, setVolume] = useState(0.5);
   const [sfxOn, setSfxOn] = useState(true);
   const [burstKey, setBurstKey] = useState(0);
   const [notifPerm, setNotifPerm] = useState<string>("default");
@@ -530,8 +551,6 @@ export default function Page() {
         rememberPref = localStorage.getItem(REMEMBER_PREF_KEY) !== "0";
         const savedEmail = localStorage.getItem(REMEMBERED_EMAIL_KEY);
         if (savedEmail) setEmail(savedEmail);
-        const vol = parseFloat(localStorage.getItem("solo-volume") || "0.5");
-        if (!Number.isNaN(vol)) setVolume(Math.min(1, Math.max(0, vol)));
         const sfxPref = localStorage.getItem("solo-sfx") !== "0";
         setSfxOn(sfxPref); setSfxEnabled(sfxPref);
         if (localStorage.getItem("solo-music") === "1") setMusicOn(true);
@@ -641,7 +660,7 @@ export default function Page() {
       try {
         if (localStorage.getItem("solo-music") === "1") {
           if (tracksRef.current.length > 0) playRandomTrack();
-          else setMusic(true, parseFloat(localStorage.getItem("solo-volume") || "0.5"));
+          else setMusic(true);
         }
       } catch {}
       window.removeEventListener("pointerdown", resumeMusic);
@@ -728,7 +747,7 @@ export default function Page() {
     const pickTrack = choices[Math.floor(Math.random() * choices.length)];
     const a = ensureAudio();
     a.src = pickTrack.url;
-    a.volume = volume;
+    a.volume = 1; /* full app volume — device buttons control loudness */
     nowPlayingRef.current = pickTrack.id;
     setNowPlaying(pickTrack.id);
     a.play().catch(() => { showToast("🎵 TAP MUSIC ON TO START YOUR SONG, PLAYER."); });
@@ -737,7 +756,7 @@ export default function Page() {
     const next = !musicOn; setMusicOn(next);
     try { localStorage.setItem("solo-music", next ? "1" : "0"); } catch {}
     if (tracksRef.current.length > 0) {
-      setMusic(false, volume); // custom songs replace the System theme
+      setMusic(false); // custom songs replace the System theme
       const a = ensureAudio();
       if (next) {
         if (a.src && nowPlayingRef.current) a.play().catch(() => playRandomTrack());
@@ -745,14 +764,9 @@ export default function Page() {
         showToast("🎵 YOUR SONG: ON — SHUFFLE MODE, PLAYER.");
       } else a.pause();
     } else {
-      setMusic(next, volume);
+      setMusic(next);
       if (next) showToast("🎵 SYSTEM THEME: ON — CONQUER, PLAYER.");
     }
-  }
-  function changeVolume(v: number) {
-    setVolume(v); setMusicVolume(v);
-    if (audioRef.current) audioRef.current.volume = v;
-    try { localStorage.setItem("solo-volume", String(v)); } catch {}
   }
   async function uploadSongs(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -775,7 +789,7 @@ export default function Page() {
       setTracks(current); tracksRef.current = current;
       sfx("open");
       showToast(`🎵 ${added} SONG${added > 1 ? "S" : ""} ADDED (${current.length}/3). SHUFFLE READY, PLAYER.`);
-      if (musicOn) { setMusic(false, volume); playRandomTrack(); }
+      if (musicOn) { setMusic(false); playRandomTrack(); }
     }
   }
   async function removeSong(id: string) {
@@ -788,7 +802,7 @@ export default function Page() {
       nowPlayingRef.current = ""; setNowPlaying("");
       if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
       if (musicOn && next.length > 0) playRandomTrack();
-      else if (musicOn) setMusic(true, volume);
+      else if (musicOn) setMusic(true);
     }
     showToast(next.length === 0 ? "🎵 CUSTOM SONGS REMOVED — SYSTEM THEME RESTORED." : "🎵 SONG REMOVED, PLAYER.");
   }
@@ -798,8 +812,18 @@ export default function Page() {
     setTracks([]); tracksRef.current = [];
     nowPlayingRef.current = ""; setNowPlaying("");
     if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
-    if (musicOn) setMusic(true, volume);
+    if (musicOn) setMusic(true);
     showToast("🎵 ALL CUSTOM SONGS REMOVED — SYSTEM THEME RESTORED.");
+  }
+  const pfpInputRef = useRef<HTMLInputElement>(null);
+  async function changeDashboardPhoto(file?: File | null) {
+    if (!file) return;
+    try {
+      const img = await processPfpFile(file);
+      persist({ ...s, avatarImage: img });
+      showToast("📸 PROFILE PICTURE UPDATED. Synced to all devices.");
+    } catch (e: any) { showToast("⚠️ " + (e?.message || "Invalid image.")); }
+    if (pfpInputRef.current) pfpInputRef.current.value = "";
   }
   function toggleSfx() {
     const next = !sfxOn; setSfxOn(next); setSfxEnabled(next);
@@ -1005,14 +1029,14 @@ export default function Page() {
           ? "Player, the day is ending and quests remain. Your future self is watching."
           : "A new day. New quests. The Weakest Hunter becomes the Monarch one day at a time.";
   const syncLabel = !online
-    ? "📴 OFFLINE MODE — progress saved on this device"
-    : syncStatus === "syncing" ? "🔄 SYNCING PLAYER RECORD…"
-    : syncStatus === "pending" ? "💾 CHANGES SAVED ON THIS DEVICE — syncing…"
-    : syncStatus === "error" ? `⚠️ SYNC PAUSED — ${syncError || "cloud unreachable"}. Progress saved on this device.`
-    : syncStatus === "auth" ? "🔐 SESSION EXPIRED — sign in again to sync. Progress saved on this device."
-    : syncStatus === "synced" ? "✅ SYNCED — progress follows you on any device"
-    : supabaseConfigured ? "💾 LOCAL SAVE ACTIVE — sign in once online to sync devices"
-    : "💾 SIMULATION MODE — data stays in this browser";
+    ? "📴 OFFLINE — SAVED ON DEVICE"
+    : syncStatus === "syncing" ? "🔄 SYNCING…"
+    : syncStatus === "pending" ? "💾 SAVED — SYNCING…"
+    : syncStatus === "error" ? `⚠️ SYNC PAUSED — ${syncError || "cloud unreachable"}`
+    : syncStatus === "auth" ? "🔐 SESSION EXPIRED"
+    : syncStatus === "synced" ? "✅ SYNCED"
+    : supabaseConfigured ? "💾 LOCAL SAVE"
+    : "💾 SIMULATION MODE";
   const loginPanel = (
     <div className="panel login-panel" id="player-login">
       <p className="sys">☁️ Cloud Record</p>
@@ -1070,65 +1094,38 @@ export default function Page() {
             <button className="btn gold small-btn" onClick={scrollToLogin}>SIGN IN</button>
           )}
         </div>
-        {supabaseConfigured && (
-          <div className="accountbar">
-            {user ? <>
-              <span className="small">☁️ Signed in as <b>{user.email}</b></span>
-              <button className="btn ghost small-btn" onClick={signOut}>Sign Out</button>
-            </> : <>
-              <span className="small">☁️ Not signed in — progress is only on this device.</span>
-              <button className="btn gold small-btn" onClick={scrollToLogin}>SIGN IN</button>
-            </>}
-          </div>
-        )}
-        <div className="audiobar" role="group" aria-label="Music and sound controls">
+        {/* Buttons only — no detail panels, no volume bar.
+            Music runs at full app volume; device buttons set loudness. */}
+        <div className="controlbar" role="group" aria-label="System controls">
+          {supabaseConfigured && !user && (
+            <button className="btn gold small-btn" onClick={scrollToLogin}>☁️ SIGN IN</button>
+          )}
           <button className={"btn ghost small-btn" + (musicOn ? " glow-on" : "")} onClick={toggleMusic} aria-pressed={musicOn}>
             {musicOn ? "🎵 MUSIC ON" : "🎵 MUSIC OFF"}
           </button>
-          <span className="eq" aria-hidden="true">{[0,1,2,3,4].map((i) => <i key={i} className={musicOn ? "playing" : ""} style={{ animationDelay: `${i * 0.13}s` }} />)}</span>
-          <label className="vol-label">VOL
-            <input type="range" min={0} max={100} value={Math.round(volume * 100)} onChange={(e) => changeVolume(Number(e.target.value) / 100)} aria-label="Music volume" />
-          </label>
           <button className="btn ghost small-btn" onClick={toggleSfx} aria-pressed={sfxOn}>{sfxOn ? "🔊 SFX ON" : "🔇 SFX OFF"}</button>
-          <span className="muted small keys-hint">Keys 1–6 switch tabs</span>
-        </div>
-        <div className="songbar">
-          <div className="row" style={{ alignItems: "center" }}>
-            <label className="btn ghost small-btn" style={{ cursor: "pointer" }}>
-              🎧 UPLOAD YOUR SONG ({tracks.length}/3)
-              <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.flac" multiple hidden
-                onChange={(e) => { uploadSongs(e.target.files); e.target.value = ""; }} />
-            </label>
-            {tracks.length > 0 && (
-              <button className="btn ghost small-btn" onClick={() => { if (!musicOn) toggleMusic(); else playRandomTrack(nowPlayingRef.current); }}>⏭️ NEXT (RANDOM)</button>
-            )}
-            {tracks.length > 0 && <button className="btn ghost small-btn" onClick={clearSongs}>REMOVE ALL</button>}
-          </div>
-          {tracks.length > 0 ? (
-            <>
-              <p className="small" style={{ margin: "6px 0 2px" }}>
-                {musicOn && nowPlaying
-                  ? <>▶️ Now playing (shuffle): <b>{tracks.find((tr) => tr.id === nowPlaying)?.name}</b></>
-                  : "🎵 Your songs are ready — tap MUSIC ON and the System shuffles them, one at a time."}
-              </p>
-              {tracks.map((tr) => (
-                <p key={tr.id} className="small muted" style={{ margin: "2px 0" }}>
-                  {tr.id === nowPlaying && musicOn ? "▶️" : "🎵"} {tr.name} ({(tr.size / 1048576).toFixed(1)}MB){" "}
-                  <button className="btn ghost small-btn" onClick={() => removeSong(tr.id)} aria-label={`Remove ${tr.name}`}>✕</button>
-                </p>
-              ))}
-            </>
-          ) : (
-            <p className="small muted" style={{ margin: "6px 0 2px" }}>Upload up to 3 of your own songs (max 30MB each) and the System will shuffle them as your BGM.</p>
+          <label className="btn ghost small-btn" style={{ cursor: "pointer" }}>
+            🎧 UPLOAD YOUR SONG ({tracks.length}/3)
+            <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.flac" multiple hidden
+              onChange={(e) => { uploadSongs(e.target.files); e.target.value = ""; }} />
+          </label>
+          {tracks.length > 0 && (
+            <button className="btn ghost small-btn" onClick={() => { if (!musicOn) toggleMusic(); else playRandomTrack(nowPlayingRef.current); }}>⏭️ NEXT (RANDOM)</button>
           )}
-          <p className="small muted" style={{ margin: "2px 0 0" }}>Custom songs stay on this device only (they work offline) — laptop and mobile can each have their own. Progress still syncs across devices.</p>
+          {tracks.length > 0 && <button className="btn ghost small-btn" onClick={clearSongs}>REMOVE ALL</button>}
+          {tracks.map((tr) => (
+            <span key={tr.id} className="track-chip">
+              {tr.id === nowPlaying && musicOn ? "▶️" : "🎵"} {tr.name}
+              <button className="track-x" onClick={() => removeSong(tr.id)} aria-label={`Remove ${tr.name}`}>✕</button>
+            </span>
+          ))}
         </div>
         {!s.awakened ? (
           <>
             {supabaseConfigured && !user && loginPanel}
             {supabaseConfigured && user && (
               <div className="panel login-panel"><p className="sys">☁️ Cloud Record Linked</p>
-              <p className="small">Signed in as <b>{user.email}</b>. No cloud record found yet — complete your Awakening below and your progress will save to the cloud for every device.</p></div>
+              <p className="small">Signed in. Complete your Awakening below, Player.</p></div>
             )}
             <Onboarding s={s} onError={showToast} onDone={(next: State) => { persist({ ...next, awakened: true, lastDate: today, weekKey: wk, monthKey: mk }); showToast("⚔️ AWAKENING COMPLETE. Welcome, Player."); }} />
           </>
@@ -1136,7 +1133,15 @@ export default function Page() {
           <div key={tab} className="page-enter">
             {tab === "home" && (
               <>
-                <div className="spread"><h1 className="home-title"><AvatarView image={s.avatarImage} emoji={s.avatar} size={64} /> {s.name}</h1><span className="badge gold">🪙 <CountUp value={s.gold} /> GOLD</span></div>
+                <div className="spread"><h1 className="home-title">
+                  <button type="button" className="pfp-tap" onClick={() => pfpInputRef.current?.click()}
+                    aria-label="Change profile photo" title="Tap to change photo">
+                    <AvatarView image={s.avatarImage} emoji={s.avatar} size={64} />
+                    <span className="pfp-cam" aria-hidden="true">📸</span>
+                  </button>
+                  <input ref={pfpInputRef} type="file" accept="image/*" className="pfp-input" aria-label="Upload profile picture"
+                    onChange={(e) => changeDashboardPhoto(e.target.files?.[0])} />
+                  {s.name}</h1><span className="badge gold">🪙 <CountUp value={s.gold} /> GOLD</span></div>
                 <p className="sys">{rank}-RANK · {title} · 🔥 {s.streak} DAY STREAK · {today} (Asia/Kolkata)</p>
                 <div className="panel" style={{ textAlign: "center" }}>
                   <div className="diamond"><div><span className="sys">LEVEL</span><b>{s.level}</b></div></div>
@@ -1189,51 +1194,100 @@ export default function Page() {
                     </label>
                   </div>
                 </div>
-                <div className="grid">
-                  <div className="panel">
-                    <h2>STATS {s.statPoints > 0 && <span className="badge gold">+{s.statPoints} POINTS</span>}</h2>
+                {/* ===== STATS compartment ===== */}
+                <section className="panel compartment" aria-label="Stats">
+                  <div className="compartment-head">
+                    <h2>⚔️ STATS</h2>
+                    <div className={"points-in-hand" + (s.statPoints > 0 ? " has-points" : "")}>
+                      ✨ STAT POINTS IN HAND: <b>{s.statPoints}</b>
+                    </div>
+                  </div>
+                  <div className="stats-grid">
                     {(Object.keys(s.stats) as Stat[]).map((k) => (
                       <div className="statrow" key={k}>
                         <b>{k}{k === "CHA" && s.level < 10 ? " 🔒" : ""}</b>
                         <div className="bar"><i style={{ width: Math.min(100, s.stats[k]) + "%" }} /></div>
                         <span><CountUp value={s.stats[k]} /></span>
-                        <button className="btn ghost" disabled={s.statPoints <= 0 || (k === "CHA" && s.level < 10)} onClick={() => allocate(k)}>+</button>
+                        <button className="btn ghost" disabled={s.statPoints <= 0 || (k === "CHA" && s.level < 10)} onClick={() => allocate(k)} aria-label={`Add one point to ${k}`}>+</button>
                       </div>
                     ))}
-                    <p className="muted small">STR fitness · AGI flute/skills · INT study · VIT health/peace · CHA partner/social (Lv.10)</p>
                   </div>
-                  <div className="panel">
-                    <h2>TITLES & GOALS</h2>
-                    <p>{s.titles.map((t) => <span key={t} className="badge purple">{t}</span>)}</p>
-                    <ul>{s.goals.map((ggoal) => <li key={ggoal}>{ggoal}</li>)}</ul>
+                </section>
+                {/* ===== GOALS compartment ===== */}
+                <section className="panel compartment" aria-label="Goals">
+                  <div className="compartment-head">
+                    <h2>🎯 GOALS</h2>
+                    <span>{s.titles.map((t) => <span key={t} className="badge purple">{t}</span>)}</span>
                   </div>
-                  <div className="panel">
-                    <h2>SHADOW ARMY</h2>
-                    {SHADOWS.map((sh) => (
-                      <p key={sh.name} className={s.level >= sh.lvl ? "" : "muted"}>
-                        {s.level >= sh.lvl ? sh.icon : "🔒"} <b>{s.level >= sh.lvl ? sh.name : "Locked"}</b> · Lv.{sh.lvl === 999 ? "?" : sh.lvl} · {sh.bonus}
-                      </p>
-                    ))}
+                  <div className="goals-grid">
+                    {s.goals.map((ggoal) => {
+                      const pct = goalProgress(ggoal, s);
+                      return (
+                        <div className="goal-row" key={ggoal}>
+                          <span className="goal-name">{ggoal}</span>
+                          <div className="goal-bar-wrap">
+                            <div className="bar goal-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${ggoal} progress`}>
+                              <i style={{ width: pct + "%" }} />
+                            </div>
+                            <span className="goal-pct">{pct}%</span>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <div className="panel">
-                    <h2>PLAYER RECORD</h2>
-                    {supabaseConfigured ? (
-                      user ? <>
-                        <p className="small">☁️ Synced as {user.email}. Progress follows you on any device, and this device keeps working offline — changes sync when internet returns.</p>
-                        <button className="btn ghost" onClick={signOut}>Sign Out</button>
-                      </> : loginPanel
-                    ) : <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
-                    <hr style={{ borderColor: "rgba(53,214,255,.25)" }} />
-                    <p className="sys">📸 Profile Picture</p>
-                    <PfpUpload image={s.avatarImage} emoji={s.avatar} onError={showToast}
-                      onChange={(img) => { persist({ ...s, avatarImage: img }); showToast(img ? "📸 PROFILE PICTURE UPDATED. Synced to all devices." : "PROFILE PICTURE REMOVED. Emblem avatar restored."); }} />
-                    <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={s.avatar === a && !s.avatarImage ? "on" : ""} onClick={() => persist({ ...s, avatar: a, avatarImage: "" })}>{a}</button>)}</div>
-                    <div className="row">
-                      <button className="btn ghost" onClick={() => persist({ ...s, awakened: false })}>Replay Awakening</button>
-                      <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) { forceUploadRef.current = true; persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); } }}>Reset</button>
-                    </div>
+                </section>
+                {/* ===== SHADOW ARMY compartment ===== */}
+                <section className="panel compartment" aria-label="Shadow Army">
+                  <div className="compartment-head"><h2>🌑 SHADOW ARMY</h2></div>
+                  {(() => {
+                    const next = SHADOWS.find((sh) => sh.lvl < 999 && s.level < sh.lvl);
+                    return next ? (
+                      <div className="shadow-next">
+                        <span className="shadow-next-icon" aria-hidden="true">{next.icon}</span>
+                        <div>
+                          <p className="sys">Next shadow to unlock</p>
+                          <h3>{next.name} · Lv.{next.lvl}</h3>
+                          <p className="small">⚡ Super power: <b>{next.bonus}</b> — {next.power}</p>
+                          <div className="goal-bar-wrap">
+                            <div className="bar goal-bar" role="progressbar" aria-valuenow={Math.min(100, Math.round((s.level / next.lvl) * 100))} aria-valuemin={0} aria-valuemax={100} aria-label={`Progress to ${next.name}`}>
+                              <i style={{ width: Math.min(100, (s.level / next.lvl) * 100) + "%" }} />
+                            </div>
+                            <span className="goal-pct">Lv.{s.level}/{next.lvl}</span>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="shadow-next-all">👑 ALL SHADOWS UNLOCKED, MONARCH. The army is yours. ARISE.</p>
+                    );
+                  })()}
+                  <div className="shadow-grid">
+                    {SHADOWS.map((sh) => {
+                      const unlocked = s.level >= sh.lvl;
+                      const isNext = sh.lvl < 999 && !unlocked && SHADOWS.find((x) => x.lvl < 999 && s.level < x.lvl)?.name === sh.name;
+                      return (
+                        <div key={sh.name} className={"shadow-card" + (unlocked ? " unlocked" : " locked") + (isNext ? " next" : "")}>
+                          <span className="shadow-icon" aria-hidden="true">{unlocked || isNext ? sh.icon : "🔒"}</span>
+                          <b>{unlocked || isNext ? sh.name : "Locked"}</b>
+                          <span className="small muted">Lv.{sh.lvl === 999 ? "?" : sh.lvl}</span>
+                          <span className="small">{unlocked ? sh.bonus : isNext ? "NEXT · " + sh.bonus : "🔒 " + sh.bonus}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+                <div className="panel">
+                  <h2>PLAYER RECORD</h2>
+                  {supabaseConfigured && !user && loginPanel}
+                  {!supabaseConfigured && <p className="small muted">Simulation mode — add Supabase env vars in Vercel to enable cloud sync (see README).</p>}
+                  <div className="avatarpick">{["⚔️", "🗡️", "👑", "🌑", "🐉", "🪈", "🔥", "💀"].map((a) => <button key={a} className={s.avatar === a && !s.avatarImage ? "on" : ""} onClick={() => persist({ ...s, avatar: a, avatarImage: "" })}>{a}</button>)}</div>
+                  <div className="row">
+                    <button className="btn ghost" onClick={() => persist({ ...s, awakened: false })}>Replay Awakening</button>
+                    <button className="btn danger" onClick={() => { if (confirm("Reset ALL progress, Player? The System does not forgive twice.")) { forceUploadRef.current = true; persist({ ...fresh(), lastDate: today, weekKey: wk, monthKey: mk }); } }}>Reset</button>
                   </div>
                 </div>
+                {supabaseConfigured && user && (
+                  <button className="btn signout-btn" onClick={signOut}>⏻ SIGN OUT</button>
+                )}
               </>
             )}
             {tab === "quests" && (
