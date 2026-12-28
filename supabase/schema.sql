@@ -5,7 +5,6 @@
 
 create table if not exists public.player_state (
   user_id uuid primary key references auth.users (id) on delete cascade,
-  player_name text,
   state jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );

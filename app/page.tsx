@@ -349,7 +349,7 @@ export default function Page() {
   }
   async function uploadState(client: any, u: any, snapshot: State, modifiedAt: number) {
     const { data, error } = await withTimeout<any>(
-      client.from("player_state").upsert({ user_id: u.id, player_name: snapshot.name, state: snapshot }, { onConflict: "user_id" }).select("updated_at").maybeSingle(),
+      client.from("player_state").upsert({ user_id: u.id, state: snapshot }, { onConflict: "user_id" }).select("updated_at").maybeSingle(),
       30000
     );
     if (error) throw error;
