@@ -182,6 +182,18 @@ function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
     new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
   ]);
 }
+/* Turn a Supabase/network failure into a short, honest reason for the
+   sync bar. Never includes tokens or secrets. */
+function describeSyncError(err: any): string {
+  const code = String(err?.code || err?.status || "");
+  const msg = String(err?.message || err || "");
+  if (/timeout/i.test(msg)) return "cloud took too long to answer (slow network)";
+  if (code === "42501" || /permission denied|row-level security|rls/i.test(msg)) return "cloud refused access (permission) — sign out and sign in again";
+  if (code === "401" || code === "403" || /jwt|token|session|not authenticated|invalid claim/i.test(msg)) return "session expired — sign in again";
+  if (/failed to fetch|network|load failed/i.test(msg)) return "could not reach the cloud (network)";
+  if (code.startsWith("PGRST")) return `cloud database error (${code})`;
+  return msg ? msg.slice(0, 90) : "unknown cloud error";
+}
 function grind(lvl: number, cal: string) {
   const base = cal === "HARDCORE+" ? 40 : cal === "HARDCORE" ? 30 : 20;
   const reps = Math.min(100, base + (lvl - 1) * 2);
@@ -256,7 +268,10 @@ export default function Page() {
   const [battle, setBattle] = useState<{ m: any; log: string[]; php: number; mhp: number; over: boolean } | null>(null);
   const saveTimer = useRef<any>(null);
   const [online, setOnline] = useState(true);
-  const [syncStatus, setSyncStatus] = useState<"synced" | "syncing" | "pending" | "offline" | "local" | "error">("local");
+  const [syncStatus, setSyncStatus] = useState<"synced" | "syncing" | "pending" | "offline" | "local" | "error" | "auth">("local");
+  const [syncError, setSyncError] = useState("");
+  const retryTimer = useRef<any>(null);
+  const retryAttempt = useRef(0);
   const userRef = useRef<any>(null);
   const stateRef = useRef<State>(s);
   const metaRef = useRef<{ lastModified: number; dirty: boolean; userId?: string }>({ lastModified: 0, dirty: false });
@@ -334,8 +349,8 @@ export default function Page() {
   }
   async function uploadState(client: any, u: any, snapshot: State, modifiedAt: number) {
     const { data, error } = await withTimeout<any>(
-      client.from("player_state").upsert({ user_id: u.id, player_name: snapshot.name, state: snapshot }).select("updated_at").maybeSingle(),
-      12000
+      client.from("player_state").upsert({ user_id: u.id, player_name: snapshot.name, state: snapshot }, { onConflict: "user_id" }).select("updated_at").maybeSingle(),
+      30000
     );
     if (error) throw error;
     const serverAt = data?.updated_at ? Date.parse(data.updated_at) : Date.now();
@@ -351,18 +366,63 @@ export default function Page() {
       syncQueuedRef.current = true;
     }
   }
-  async function syncNow() {
-    const client = getSupabase(rememberRef.current);
-    const u = userRef.current;
-    if (!client || !u) { setSyncStatus("local"); return; }
+  function scheduleSyncRetry() {
+    clearTimeout(retryTimer.current);
+    const delay = Math.min(60000, 5000 * Math.pow(2, retryAttempt.current));
+    retryAttempt.current += 1;
+    retryTimer.current = setTimeout(() => { if (navigator.onLine && userRef.current) syncNow(); }, delay);
+  }
+  /* Find the client that actually holds a live session. The remember-me
+     toggle uses two clients with the same storage key but different
+     storage backends (local vs session), and the cached-user fallback can
+     set userRef without a valid token — syncing through the wrong client
+     sends unauthenticated requests that RLS rejects. Check both, refresh
+     once, and only then declare the session dead. */
+  async function resolveSessionClient(preferred?: any): Promise<{ client: any; user: any } | null> {
+    const candidates = [preferred, getSupabase(rememberRef.current), getSupabase(true), getSupabase(false)]
+      .filter((c, i, arr) => c && arr.indexOf(c) === i);
+    for (const c of candidates) {
+      try {
+        const { data } = await withTimeout<any>(c.auth.getSession(), 8000);
+        if (data?.session?.user) {
+          rememberRef.current = c === getSupabase(false) ? false : true;
+          return { client: c, user: data.session.user };
+        }
+      } catch {}
+    }
+    for (const c of candidates) {
+      try {
+        const { data, error } = await withTimeout<any>(c.auth.refreshSession(), 10000);
+        if (!error && data?.session?.user) {
+          rememberRef.current = c === getSupabase(false) ? false : true;
+          return { client: c, user: data.session.user };
+        }
+      } catch {}
+    }
+    return null;
+  }
+  async function syncNow(preferredClient?: any) {
+    if (!userRef.current && !preferredClient) { setSyncStatus("local"); return; }
     if (!navigator.onLine) { setSyncStatus("offline"); return; }
     if (syncingRef.current) { syncQueuedRef.current = true; return; }
     syncingRef.current = true;
     setSyncStatus("syncing");
     try {
+      const resolved = await resolveSessionClient(preferredClient);
+      if (!resolved) {
+        // Truly signed out / dead session: say so honestly instead of
+        // pretending the cloud record is linked.
+        setUser(null); userRef.current = null;
+        setSyncError("session expired");
+        setSyncStatus("auth");
+        return;
+      }
+      const client = resolved.client;
+      const u = resolved.user;
+      setUser(u); userRef.current = u;
       const { data: row, error } = await withTimeout<any>(
         client.from("player_state").select("state, updated_at").eq("user_id", u.id).maybeSingle(),
-        12000
+        20000
       );
       if (error) throw error;
       const cloudAt = row?.updated_at ? Date.parse(row.updated_at) : 0;
@@ -404,9 +464,15 @@ export default function Page() {
         saveMeta();
         setSyncStatus("synced");
       }
-    } catch {
-      // Offline or unreachable cloud: local progress is already saved.
-      setSyncStatus(navigator.onLine ? "error" : "offline");
+      retryAttempt.current = 0;
+      setSyncError("");
+    } catch (err: any) {
+      // Local progress is already saved; surface the real reason and
+      // retry with backoff while online.
+      console.error("[solo-sync] sync failed:", { code: err?.code, status: err?.status, message: err?.message, details: err?.details, hint: err?.hint });
+      setSyncError(describeSyncError(err));
+      if (navigator.onLine) { setSyncStatus("error"); scheduleSyncRetry(); }
+      else setSyncStatus("offline");
     } finally {
       syncingRef.current = false;
       if (syncQueuedRef.current) {
@@ -493,19 +559,29 @@ export default function Page() {
       const client = getSupabase(rememberPref);
       let sessionUser: any = null;
       if (client && navigator.onLine) {
-        try {
-          const { data } = await withTimeout(client.auth.getSession(), 6000);
-          sessionUser = data.session?.user ?? null;
-        } catch { sessionUser = null; }
+        // The live session may sit in either storage backend; check both
+        // so sync runs through the client that actually holds the token.
+        for (const c of [client, getSupabase(!rememberPref)]) {
+          if (!c || sessionUser) continue;
+          try {
+            const { data } = await withTimeout<any>(c.auth.getSession(), 8000);
+            if (data.session?.user) {
+              sessionUser = data.session.user;
+              rememberRef.current = c === getSupabase(false) ? false : true;
+              setRemember(rememberRef.current);
+            }
+          } catch {}
+        }
       }
       const effectiveUser = sessionUser ?? cachedUser;
       if (effectiveUser) { setUser(effectiveUser); userRef.current = effectiveUser; }
-      if (client) {
-        client.auth.onAuthStateChange((_e, session) => {
+      for (const c of [getSupabase(true), getSupabase(false)]) {
+        if (!c) continue;
+        c.auth.onAuthStateChange((_e, session) => {
           setUser(session?.user ?? null);
           userRef.current = session?.user ?? null;
           if (session?.user && navigator.onLine) setTimeout(() => { syncNow(); }, 300);
-          if (!session?.user) setSyncStatus("local");
+          if (!session?.user && !userRef.current) setSyncStatus("local");
         });
       }
       if (st) { setS(st); stateRef.current = st; }
@@ -912,7 +988,7 @@ export default function Page() {
     }
     if (data.user) {
       setUser(data.user); userRef.current = data.user; sfx("open"); setBurstKey(Date.now());
-      await syncNow();
+      await syncNow(client);
       showToast(stateRef.current.awakened
         ? "☁️ PLAYER RECORD LOADED. Welcome back, Player."
         : "☁️ SIGNED IN. Complete your Awakening — progress will sync to every device.");
@@ -932,7 +1008,8 @@ export default function Page() {
     ? "📴 OFFLINE MODE — progress saved on this device"
     : syncStatus === "syncing" ? "🔄 SYNCING PLAYER RECORD…"
     : syncStatus === "pending" ? "💾 CHANGES SAVED ON THIS DEVICE — syncing…"
-    : syncStatus === "error" ? "⚠️ SYNC PAUSED — progress saved on this device, will retry"
+    : syncStatus === "error" ? `⚠️ SYNC PAUSED — ${syncError || "cloud unreachable"}. Progress saved on this device.`
+    : syncStatus === "auth" ? "🔐 SESSION EXPIRED — sign in again to sync. Progress saved on this device."
     : syncStatus === "synced" ? "✅ SYNCED — progress follows you on any device"
     : supabaseConfigured ? "💾 LOCAL SAVE ACTIVE — sign in once online to sync devices"
     : "💾 SIMULATION MODE — data stays in this browser";
@@ -986,6 +1063,12 @@ export default function Page() {
         <div className={"syncbar " + (!online ? "offline" : syncStatus)} role="status" aria-live="polite">
           <span className="sync-dot" aria-hidden="true" />
           <span>{syncLabel}</span>
+          {online && user && (syncStatus === "error" || syncStatus === "pending") && (
+            <button className="btn gold small-btn" onClick={() => { retryAttempt.current = 0; syncNow(); }}>↻ RETRY SYNC</button>
+          )}
+          {online && syncStatus === "auth" && (
+            <button className="btn gold small-btn" onClick={scrollToLogin}>SIGN IN</button>
+          )}
         </div>
         {supabaseConfigured && (
           <div className="accountbar">
