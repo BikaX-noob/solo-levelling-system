@@ -222,3 +222,13 @@ h1{animation:titleGlow 3s ease-in-out infinite}
 .shadow-card.locked{opacity:.62}
 .shadow-icon{font-size:30px;line-height:1.1}
 @media(max-width:640px){.compartment{padding:16px}.shadow-next{flex-direction:column}.points-in-hand{font-size:11px}}
+
+/* ===== Shop gold balance box (28 Dec) ===== */
+.shop-head{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.shop-head h1{margin:.2em 0}
+.gold-box{display:flex;align-items:center;gap:14px;margin-left:auto;padding:12px 22px 12px 16px;border:2px solid var(--gold);background:linear-gradient(135deg,rgba(60,42,0,.72),rgba(24,16,0,.88));clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px);box-shadow:0 0 26px rgba(255,211,77,.55),inset 0 0 22px rgba(255,211,77,.22)}
+.gold-box-coin{font-size:40px;line-height:1;filter:drop-shadow(0 0 12px rgba(255,211,77,.95))}
+.gold-box-text{display:flex;flex-direction:column;gap:2px}
+.gold-box-label{font-family:Orbitron,sans-serif;font-size:11px;font-weight:700;letter-spacing:.32em;color:var(--gold);text-shadow:0 0 10px rgba(255,211,77,.8)}
+.gold-box-amount{font-family:Orbitron,sans-serif;font-size:clamp(30px,5vw,42px);font-weight:900;line-height:1;color:#ffe27a;text-shadow:0 0 16px rgba(255,211,77,.95),0 0 42px rgba(255,170,0,.55)}
+@media(max-width:640px){.gold-box{padding:10px 18px 10px 14px}.gold-box-coin{font-size:32px}}

@@ -1364,7 +1364,17 @@ export default function Page() {
             )}
             {tab === "shop" && (
               <>
-                <h1>SHOP</h1><p className="sys">🪙 {s.gold} GOLD · Daily deals rotate by date · No buy-back. The System is ruthless.</p>
+                <div className="shop-head">
+                  <h1>SHOP</h1>
+                  <div className="gold-box" role="status" aria-label={`Player gold: ${s.gold}`}>
+                    <span className="gold-box-coin" aria-hidden="true">🪙</span>
+                    <span className="gold-box-text">
+                      <span className="gold-box-label">PLAYER GOLD</span>
+                      <span className="gold-box-amount"><CountUp value={s.gold} /></span>
+                    </span>
+                  </div>
+                </div>
+                <p className="sys">Daily deals rotate by date · No buy-back. The System is ruthless.</p>
                 <h2>ITEMS</h2>
                 <div className="grid stagger">
                   {SHOP.map((i) => {
