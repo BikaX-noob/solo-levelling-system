@@ -5,7 +5,7 @@
    (see app/page.tsx). Supabase/API requests are never cached here.
    Note: closed-app push requires a push server + VAPID keys (future upgrade).
    Current notifications fire while the app/PWA is open via showNotification. */
-const VERSION = "v3";
+const VERSION = "v4";
 const SHELL_CACHE = `solo-system-shell-${VERSION}`;
 const STATIC_CACHE = `solo-system-static-${VERSION}`;
 const FONT_CACHE = `solo-system-fonts-${VERSION}`;
